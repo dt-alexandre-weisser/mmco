@@ -25,8 +25,13 @@
   line-height: 16px;
 }
 
-.mmco-button--approve {
+.mmco-button--approve,
+.mmco-button--slack.mmco-button--compact {
   flex-shrink: 0;
+}
+
+.mmco-button[hidden] {
+  display: none;
 }
 
 .mmco-button--approve[data-state="pending"],

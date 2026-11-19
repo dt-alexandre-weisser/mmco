@@ -199,10 +199,10 @@
     return (template || SLACK_TEMPLATE_DEFAULT).replaceAll('{url}', url).replaceAll('{rdm}', randomEmoji);
   };
 
-  const makeSlackButton = (url) => {
+  const makeSlackButton = (url, compact = false) => {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = `${BUTTON_CLASS} mmco-button--slack`;
+    button.className = `${BUTTON_CLASS} mmco-button--slack${compact ? ' mmco-button--compact' : ''}`;
     const icon = document.createElement('span');
     icon.className = 'mmco-icon';
     const label = document.createElement('span');
@@ -247,7 +247,8 @@
   // The rows found are sent to mmco.app once, which asks GitHub who wrote each pull request and
   // whether the gh login approved it. Until it answers the button stays hidden (`pending`); then
   // it shows, turns into a small checkmark (already approved), or stays hidden (`own`: the gh
-  // login wrote the pull request, which the page's markup does not always tell).
+  // login wrote the pull request, which the page's markup does not always tell). A row of one's
+  // own gets a "Slack it" button instead, to ask for the review.
   const APPROVE_LABELS = { pending: '', own: '', idle: 'Approve', running: 'Approving…', done: '', failed: 'Failed' };
   const PENDING_MAX_MS = 5000; // no answer from mmco.app: show the button, a click tells why
   const approvals = new Map(); // "owner/repo#number" (lowercase) -> {state, title}, survives GitHub's re-renders
@@ -271,7 +272,7 @@
     return user ? user.textContent.trim().replace(/^@/, '').toLowerCase() : '';
   };
 
-  const makeApproveButton = (repo, number) => {
+  const makeApproveButton = (repo, number, slack) => {
     const key = approvalKey(repo, number);
     const button = document.createElement('button');
     button.type = 'button';
@@ -285,6 +286,7 @@
     const set = (state, title) => {
       approvals.set(key, { state, title });
       button.dataset.state = state;
+      slack.hidden = state !== 'own';
       label.textContent = APPROVE_LABELS[state];
       button.title = title || `mmco: approve ${repo}#${number} as you (gh login of this Mac)`;
     };
@@ -338,12 +340,15 @@
       const m = path.match(/^\/([^/]+\/[^/]+)\/pull\/(\d+)$/);
       if (!m) continue;
       const row = link.closest('li, [role="listitem"], .js-issue-row');
-      if (!row || row.querySelector('.mmco-button--approve')) continue;
-      if (rowAuthor(row) === me) continue;
+      if (!row || row.querySelector('.mmco-button--approve, .mmco-button--slack')) continue;
       const heading = link.closest('h1, h2, h3, h4');
+      const anchor = heading && row.contains(heading) ? heading : link;
       const repo = m[1];
       const number = Number(m[2]);
-      (heading && row.contains(heading) ? heading : link).insertAdjacentElement('afterend', makeApproveButton(repo, number));
+      const slack = makeSlackButton(`${location.origin}/${repo}/pull/${number}`, true);
+      anchor.insertAdjacentElement('afterend', slack);
+      if (rowAuthor(row) === me) continue; // the markup already tells: Slack it only, nothing to ask
+      anchor.insertAdjacentElement('afterend', makeApproveButton(repo, number, slack));
       const key = approvalKey(repo, number);
       if (!asked.has(key)) unknown.push({ key, repo, number });
     }
