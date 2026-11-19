@@ -14,6 +14,7 @@ let hostFailedAt = 0;
 const clients = new Set();
 const runs = new Map(); // key(repo) -> last `run` message from the host
 const pending = new Map(); // key(repo) -> {repo, branch} checkout requests awaiting the host
+const approving = new Map(); // "repo#number" -> {repo, number} approvals awaiting the host
 
 const broadcast = (message) => {
   for (const port of clients) {
@@ -28,6 +29,10 @@ const failHost = (message) => {
   broadcast({ type: 'host-error', message, extensionId: chrome.runtime.id });
   for (const { repo, branch } of pending.values()) broadcast({ type: 'checkout-fallback', repo, branch });
   pending.clear();
+  for (const { repo, number } of approving.values()) {
+    broadcast({ type: 'approved', repo, number, ok: false, message: `mmco.app unreachable: ${message}` });
+  }
+  approving.clear();
 };
 
 const connectHost = () => {
@@ -41,6 +46,7 @@ const connectHost = () => {
       runs.set(key(message.repo), message);
       pending.delete(key(message.repo));
     }
+    if (message?.type === 'approved') approving.delete(`${key(message.repo)}#${message.number}`);
     broadcast(message);
   });
   port.onDisconnect.addListener(() => {
@@ -91,6 +97,23 @@ chrome.runtime.onConnect.addListener((port) => {
         }
         break;
       }
+      case 'approve': {
+        // No fallback: only mmco.app holds the gh login that submits the review.
+        const number = message.number;
+        approving.set(`${key(repo)}#${number}`, { repo, number });
+        if (!toHost({ id, type: 'approve', repo, number })) {
+          approving.delete(`${key(repo)}#${number}`);
+          port.postMessage({
+            type: 'approved', repo, number, ok: false,
+            message: `mmco.app unreachable${hostError ? `: ${hostError}` : ''}`,
+          });
+        }
+        break;
+      }
+      case 'approval-states':
+        // Best effort: without the host the rows keep their Approve button.
+        toHost({ id, type: 'approval-states', prs: message.prs || [] });
+        break;
       case 'stop':
         toHost({ id, type: 'stop', repo });
         break;

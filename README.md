@@ -8,7 +8,7 @@ Three pieces, one flow:
 | --- | --- | --- |
 | CLI | `bin/mmco` | Does everything: fetch, cleanup, checkout, open the folder, run the post-checkout block. Usable from a terminal on its own. |
 | macOS app | `app/` | Faceless `mmco://` URL handler and Chrome native-messaging host. Starts CLI runs, reports their state to the extension, hosts the Settings window. |
-| Chrome extension | `extension/` | Injects **Checkout locally** on GitHub PR and branch pages, with a spinner while the run goes on; popup with the run state, Go, Stop and Settings. |
+| Chrome extension | `extension/` | Injects **Checkout locally** on GitHub PR and branch pages, with a spinner while the run goes on, and **Approve** on pull request lists; popup with the run state, Go, Stop and Settings. |
 
 ## Install
 
@@ -30,6 +30,7 @@ Re-run `./install.sh` after pulling changes, then reload the extension in `chrom
 
 - On a GitHub PR: click **Checkout locally** next to the head branch. It spins through the checkout, reads **Post-checkout…** while the block runs, then **Checked out** or **Failed** (hover for the reason).
 - On `/branches`: each row has a small **mmco** button with the same states.
+- On a repo's `/pulls` list and on the `/issues/<view>` dashboard: each pull request row has a blue **Approve** button after its title, except on your own pull requests. One click submits an approving review, with no confirmation and no comment. It turns into a small green checkmark, or red **Failed** (hover for GitHub's reason, click to retry). A pull request you have already approved shows the checkmark instead of the button.
 - Anywhere on GitHub: the toolbar popup shows the detected repo and branch, the current run (phase, last log lines), lets you type another branch, and holds **Stop**, **Settings…**, **Config file** and **Log**.
 - Terminal: `mmco DiliTrust/module-mm feat/MM-1234`, `mmco DiliTrust/module-mm` (default branch), `mmco --path ~/dev/foo some-branch`. `--in vscode` / `--in terminal` before the other arguments overrides the row's choice. `mmco --state DiliTrust/module-mm` prints the last run's state.
 
@@ -80,7 +81,13 @@ Deletes local branches whose upstream is gone (remote branch deleted) and local 
 
 The extension's background worker opens a `chrome.runtime.connectNative("com.aweisser.mmco")` port. Chrome starts `mmco.app`'s binary with the extension origin as argument, which puts it in host mode (`NativeHost.swift`). The host spawns the CLI in its own session with its streams on `/dev/null`, because Chrome kills the host a couple of seconds after the port closes and the run must outlive it. State flows through the run folder, never through pipes. **Stop** is `SIGTERM` to the run's process group, `SIGKILL` five seconds later.
 
+### Approve
+
+The extension holds no GitHub token. A click sends `approve` with `owner/repo` and the PR number to the host, which runs `gh api --method POST repos/<owner>/<repo>/pulls/<n>/reviews -f event=APPROVE` (`Approver.swift`): one REST call under the account `gh` is logged in with on this Mac. There is no `mmco://` fallback: without the host the button reports **Failed**. What a row shows comes from a second message, `approval-states`: the rows found on the page go to the host once, which asks GitHub in one GraphQL call for each pull request's author and `latestOpinionatedReviews`, and answers with `own` (written by the `gh` user: no button) and `approved` (checkmark). The page's markup is only a shortcut: a row whose author link names the signed-in user is skipped without asking, but the dashboard views do not always expose it. Until the answer lands, about a second, the button is hidden; after five seconds without one it shows anyway, and a click reports the reason. A dismissed approval, or one followed by your own request for changes, counts as not approved.
+
 ## Known limits
+
+- **Approve** acts as the `gh` account, which may differ from the account signed in to GitHub in Chrome. Without the host every row shows **Approve** after five seconds, approved or not.
 
 - PRs from a fork: the branch lives on the fork, not on `origin`; the run lands on the default branch with a warning.
 - The app is built for the machine's CPU architecture. `install.sh` rebuilds it locally, so nothing is signed or notarised.
@@ -92,7 +99,7 @@ The extension's background worker opens a `chrome.runtime.connectNative("com.awe
 
 ```
 bin/mmco                  the CLI
-app/Sources/*.swift       AppKit shell, SwiftUI settings, NativeHost + RunLauncher (Chrome host)
+app/Sources/*.swift       AppKit shell, SwiftUI settings, NativeHost + RunLauncher + Approver (Chrome host)
 app/Info.plist            LSUIElement, mmco:// scheme
 app/build.sh              swiftc build, --install copies to ~/Applications
 extension/                manifest.json, background.js, content.js, popup.*, icons/ (gen-icons.py regenerates them)

@@ -2,7 +2,8 @@
 // branch, and answers the popup's detect/open messages. A click goes to the background service
 // worker, which talks to mmco.app over native messaging; the button then mirrors the run's state
 // (spinner while it runs, then checked out / failed). Without the host it falls back to an
-// mmco:// URL.
+// mmco:// URL. Pull request lists also get an "Approve" button per row, which has no fallback:
+// the approval is submitted by mmco.app with the local gh login.
 (() => {
   const BUTTON_CLASS = 'mmco-button';
 
@@ -238,6 +239,119 @@
     return m ? `${location.origin}${m[0]}` : null;
   };
 
+  // ---------------------------------------------------------------- approve (PR lists)
+
+  // One "Approve" button per pull request row of a repo's /pulls list and of the /issues
+  // dashboard views, except on the viewer's own pull requests. The click goes to mmco.app, which
+  // submits the approving review with the local gh login; nothing is approved from the extension.
+  // The rows found are sent to mmco.app once, which asks GitHub who wrote each pull request and
+  // whether the gh login approved it. Until it answers the button stays hidden (`pending`); then
+  // it shows, turns into a small checkmark (already approved), or stays hidden (`own`: the gh
+  // login wrote the pull request, which the page's markup does not always tell).
+  const APPROVE_LABELS = { pending: '', own: '', idle: 'Approve', running: 'Approving…', done: '', failed: 'Failed' };
+  const PENDING_MAX_MS = 5000; // no answer from mmco.app: show the button, a click tells why
+  const approvals = new Map(); // "owner/repo#number" (lowercase) -> {state, title}, survives GitHub's re-renders
+  const asked = new Set(); // keys whose approval state was already requested from mmco.app
+
+  const approvalKey = (repo, number) => `${repo.toLowerCase()}#${number}`;
+  const viewerLogin = () => (document.querySelector('meta[name="user-login"]')?.content || '').toLowerCase();
+  const onPullRequestList = () =>
+    /^\/[^/]+\/[^/]+\/pulls(\/|$)/.test(location.pathname) || /^\/issues(\/|$)/.test(location.pathname);
+
+  const rowAuthor = (row) => {
+    const link = row.querySelector('a[data-testid="author-filter-link"], a[aria-label^="Filter by author "]');
+    if (link) return link.textContent.trim().toLowerCase();
+    for (const a of row.querySelectorAll('a[href*="author"]')) {
+      let query = '';
+      try { query = decodeURIComponent(new URL(a.href).search); } catch { continue; }
+      const m = query.match(/author:"?(@?[\w-]+(?:\[bot\])?)/);
+      if (m) return m[1].replace(/^@/, '').toLowerCase();
+    }
+    const user = row.querySelector('a[data-hovercard-type="user"]');
+    return user ? user.textContent.trim().replace(/^@/, '').toLowerCase() : '';
+  };
+
+  const makeApproveButton = (repo, number) => {
+    const key = approvalKey(repo, number);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `${BUTTON_CLASS} mmco-button--compact mmco-button--approve`;
+    const icon = document.createElement('span');
+    icon.className = 'mmco-icon';
+    const label = document.createElement('span');
+    label.className = 'mmco-label';
+    button.append(icon, label);
+
+    const set = (state, title) => {
+      approvals.set(key, { state, title });
+      button.dataset.state = state;
+      label.textContent = APPROVE_LABELS[state];
+      button.title = title || `mmco: approve ${repo}#${number} as you (gh login of this Mac)`;
+    };
+    const known = approvals.get(key);
+    set(known?.state || 'pending', known?.title);
+    if (button.dataset.state === 'pending') {
+      window.setTimeout(() => { if (button.dataset.state === 'pending') set('idle'); }, PENDING_MAX_MS);
+    }
+
+    const approvedTitle = `mmco: you approved ${repo}#${number}`;
+    buttons.add({
+      button,
+      receive(message) {
+        if (message.type === 'approval-states') {
+          const mine = (message.states || []).find((state) => approvalKey(state.repo || '', state.number) === key);
+          if (!mine || !['pending', 'idle'].includes(button.dataset.state)) return;
+          if (mine.own) set('own');
+          else if (mine.approved) set('done', approvedTitle);
+          else set('idle');
+          return;
+        }
+        if (message.type !== 'approved' || approvalKey(message.repo || '', message.number) !== key) return;
+        if (message.ok) set('done', approvedTitle);
+        else set('failed', `mmco: ${message.message || 'approval failed'}\nClick to retry.`);
+      },
+    });
+
+    button.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!['idle', 'failed'].includes(button.dataset.state)) return;
+      set('running', 'mmco: approving…');
+      if (!send({ type: 'approve', repo, number })) {
+        set('failed', 'mmco: the extension was reloaded, refresh the page.');
+      }
+    });
+    return button;
+  };
+
+  const injectApprovals = () => {
+    if (!onPullRequestList()) return;
+    const me = viewerLogin();
+    if (!me) return; // signed out: nobody to approve as
+    const links = document.querySelectorAll(
+      'a[data-hovercard-type="pull_request"], a[data-testid="listitem-title-link"], a[data-testid="issue-pr-title-link"]',
+    );
+    const unknown = [];
+    for (const link of links) {
+      let path = '';
+      try { path = new URL(link.href).pathname; } catch { continue; }
+      const m = path.match(/^\/([^/]+\/[^/]+)\/pull\/(\d+)$/);
+      if (!m) continue;
+      const row = link.closest('li, [role="listitem"], .js-issue-row');
+      if (!row || row.querySelector('.mmco-button--approve')) continue;
+      if (rowAuthor(row) === me) continue;
+      const heading = link.closest('h1, h2, h3, h4');
+      const repo = m[1];
+      const number = Number(m[2]);
+      (heading && row.contains(heading) ? heading : link).insertAdjacentElement('afterend', makeApproveButton(repo, number));
+      const key = approvalKey(repo, number);
+      if (!asked.has(key)) unknown.push({ key, repo, number });
+    }
+    if (unknown.length && send({ type: 'approval-states', prs: unknown.map(({ repo, number }) => ({ repo, number })) })) {
+      for (const { key } of unknown) asked.add(key);
+    }
+  };
+
   // Buttons removed by GitHub's re-renders stay in `buttons` until the next sweep.
   const sweep = () => { for (const entry of buttons) if (!entry.button?.isConnected) buttons.delete(entry); };
 
@@ -271,6 +385,7 @@
   const inject = () => {
     const repo = injectPullRequest() || injectBranchList();
     if (repo) send({ type: 'status', repo });
+    injectApprovals();
   };
 
   globalThis.chrome?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {

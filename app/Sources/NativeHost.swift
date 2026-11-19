@@ -49,6 +49,31 @@ final class NativeHost {
             guard !repo.isEmpty else { return sendError(id, repo, "stop needs a repo") }
             stopCurrentRun(of: repo)
             sendRun(repo, replyTo: id)
+        case "approve":
+            let number = (message["number"] as? NSNumber)?.intValue ?? 0
+            guard Approver.isValid(repo: repo, number: number) else {
+                return sendApproved(id, repo, number, error: "approve needs an owner/repo and a pull request number")
+            }
+            // Off the serial queue: several approvals clicked in a row run side by side.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let error = Approver.approve(repo: repo, number: number)
+                self.queue.async { self.sendApproved(id, repo, number, error: error) }
+            }
+        case "approval-states":
+            let prs = (message["prs"] as? [[String: Any]] ?? []).compactMap { pr -> (repo: String, number: Int)? in
+                let repo = pr["repo"] as? String ?? ""
+                let number = (pr["number"] as? NSNumber)?.intValue ?? 0
+                return Approver.isValid(repo: repo, number: number) ? (repo, number) : nil
+            }
+            guard !prs.isEmpty else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let states = Approver.states(of: prs).map { ["repo": $0.repo, "number": $0.number, "approved": $0.approved, "own": $0.own] as [String: Any] }
+                self.queue.async {
+                    var payload: [String: Any] = ["type": "approval-states", "states": states]
+                    if let id { payload["replyTo"] = id }
+                    self.send(payload)
+                }
+            }
         case "open-log":
             let runLog = RunPaths.logFile(for: repo)
             let target = !repo.isEmpty && FileManager.default.fileExists(atPath: runLog.path) ? runLog : RunPaths.globalLog
@@ -161,6 +186,13 @@ final class NativeHost {
 
     private func sendError(_ id: Any?, _ repo: String, _ message: String) {
         var payload: [String: Any] = ["type": "error", "repo": repo, "message": message]
+        if let id { payload["replyTo"] = id }
+        send(payload)
+    }
+
+    private func sendApproved(_ id: Any?, _ repo: String, _ number: Int, error: String?) {
+        var payload: [String: Any] = ["type": "approved", "repo": repo, "number": number, "ok": error == nil]
+        if let error { payload["message"] = error }
         if let id { payload["replyTo"] = id }
         send(payload)
     }

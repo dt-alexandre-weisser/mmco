@@ -25,6 +25,31 @@
   line-height: 16px;
 }
 
+.mmco-button--approve {
+  flex-shrink: 0;
+}
+
+.mmco-button--approve[data-state="pending"],
+.mmco-button--approve[data-state="own"] {
+  display: none;
+}
+
+/* Already approved: a bare checkmark, no button around it. */
+.mmco-button--approve[data-state="done"] {
+  padding: 0;
+  color: var(--fgColor-success, #1a7f37);
+  background: none;
+  cursor: default;
+  filter: none;
+}
+
+.mmco-button--approve[data-state="done"] .mmco-icon {
+  width: 14px;
+  height: 14px;
+  font-size: 13px;
+  line-height: 14px;
+}
+
 .mmco-icon {
   display: none;
   width: 12px;
