@@ -8,8 +8,12 @@ struct Mapping: Identifiable, Codable, Equatable {
     var postCheckout: String
     /// Where the folder opens after the checkout: "vscode" (`code <folder>`) or "terminal" (a Terminal.app window).
     var openIn: String = "vscode"
+    /// "Claude it locally". Empty means the CLI's default, resolved at run time.
+    var claudePrompt: String = ""
+    var stackUp: String = ""
+    var stackDown: String = ""
 
-    enum CodingKeys: String, CodingKey { case repo, path, preCheckout, postCheckout, openIn }
+    enum CodingKeys: String, CodingKey { case repo, path, preCheckout, postCheckout, openIn, claudePrompt, stackUp, stackDown }
 
     init(repo: String, path: String, preCheckout: String, postCheckout: String, openIn: String = "vscode") {
         self.repo = repo
@@ -26,6 +30,9 @@ struct Mapping: Identifiable, Codable, Equatable {
         preCheckout = try c.decodeIfPresent(String.self, forKey: .preCheckout) ?? ""
         postCheckout = try c.decodeIfPresent(String.self, forKey: .postCheckout) ?? ""
         openIn = try c.decodeIfPresent(String.self, forKey: .openIn) ?? "vscode"
+        claudePrompt = try c.decodeIfPresent(String.self, forKey: .claudePrompt) ?? ""
+        stackUp = try c.decodeIfPresent(String.self, forKey: .stackUp) ?? ""
+        stackDown = try c.decodeIfPresent(String.self, forKey: .stackDown) ?? ""
     }
 
     var opensInTerminal: Bool {
@@ -38,6 +45,12 @@ struct Config: Codable, Equatable {
     var version = 1
     var cli: String?
     var mappings: [Mapping] = []
+    /// Read by the CLI only. Declared here so that saving the settings keeps them in the file.
+    var stackTtlHours: Double?
+    var maxStacks: Int?
+    var claudePermissionMode: String?
+    var claudeAllowedTools: [String]?
+    var discussIn: String?
 }
 
 enum Paths {
@@ -94,4 +107,7 @@ final class ConfigStore: ObservableObject {
 
     func defaultPre() -> String { CLIRunner.capture(["--default-pre"], config: config) }
     func defaultPost(for path: String) -> String { CLIRunner.capture(["--default-post", path], config: config) }
+    func defaultClaudePrompt() -> String { CLIRunner.capture(["--default-claude-prompt"], config: config) }
+    func defaultStackUp(for path: String) -> String { CLIRunner.capture(["--default-stack-up", path], config: config) }
+    func defaultStackDown(for path: String) -> String { CLIRunner.capture(["--default-stack-down", path], config: config) }
 }

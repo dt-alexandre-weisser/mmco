@@ -117,3 +117,113 @@
 @keyframes mmco-spin {
   to { transform: rotate(360deg); }
 }
+
+/* "Claude it locally": main button, caret and menu as one control. */
+.mmco-stack {
+  position: relative;
+  display: inline-flex;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.mmco-stack .mmco-button {
+  margin-left: 0;
+}
+
+.mmco-button--claude[data-state="idle"] {
+  background: var(--bgColor-done-emphasis, #8250df);
+}
+
+.mmco-stack-caret {
+  margin-left: 1px;
+  padding: 2px 5px;
+  border-radius: 0 6px 6px 0;
+  background: var(--bgColor-neutral-emphasis, #59636e);
+}
+
+.mmco-stack-caret:not([hidden]) {
+  display: inline-flex;
+}
+
+.mmco-stack:has(.mmco-stack-caret:not([hidden])) .mmco-button--claude {
+  border-radius: 6px 0 0 6px;
+}
+
+.mmco-stack-menu {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  padding: 4px;
+  background: var(--overlay-bgColor, #fff);
+  border: 1px solid var(--borderColor-default, #d0d7de);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(31, 35, 40, 0.2);
+}
+
+.mmco-stack-menu[hidden] {
+  display: none;
+}
+
+.mmco-stack-menu button {
+  padding: 5px 8px;
+  font: 13px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--fgColor-default, #1f2328);
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.mmco-stack-menu button:hover {
+  background: var(--bgColor-neutral-muted, #eff2f5);
+}
+
+.mmco-guide {
+  position: fixed;
+  top: 72px;
+  right: 24px;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  width: min(560px, calc(100vw - 48px));
+  max-height: calc(100vh - 120px);
+  color: var(--fgColor-default, #1f2328);
+  background: var(--overlay-bgColor, #fff);
+  border: 1px solid var(--borderColor-default, #d0d7de);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(31, 35, 40, 0.25);
+}
+
+.mmco-guide-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--borderColor-default, #d0d7de);
+}
+
+.mmco-guide-head strong {
+  flex: 1;
+}
+
+.mmco-guide-head button {
+  padding: 2px 8px;
+  font-size: 12px;
+  color: inherit;
+  background: none;
+  border: 1px solid var(--borderColor-default, #d0d7de);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.mmco-guide pre {
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

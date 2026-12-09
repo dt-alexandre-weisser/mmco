@@ -86,6 +86,24 @@ struct MappingEditor: View {
                 text: $mapping.postCheckout,
                 reset: { mapping.postCheckout = store.defaultPost(for: mapping.path) }
             )
+            PromptSection(
+                title: "Claude it locally: prompt",
+                subtitle: "What the agent is asked, in a worktree on the pull request's head. {pr}, {repo}, {branch}, {prUrl} and {worktree} are replaced. mmco appends the rules (it owns the servers) and the answer format. Empty: the default.",
+                text: $mapping.claudePrompt,
+                reset: { mapping.claudePrompt = store.defaultClaudePrompt() }
+            )
+            BlockSection(
+                title: "Claude it locally: stack up",
+                subtitle: "Starts the stack, inside the worktree, after the install. It must stay in the foreground: the stack lives as long as this block does, and mmco stops it. Variables: MMCO_REPO, MMCO_PATH (the worktree), MMCO_MAIN_PATH, MMCO_BRANCH, MMCO_PR, MMCO_STACK_DIR. Empty: the folder's start-all, dev or start script.",
+                text: $mapping.stackUp,
+                reset: { mapping.stackUp = store.defaultStackUp(for: mapping.path) }
+            )
+            BlockSection(
+                title: "Claude it locally: stack down",
+                subtitle: "What the process kill does not stop (containers). Runs twice: with MMCO_STACK_PHASE=before-remove inside the worktree, then with after-remove inside the main folder once the worktree is gone. Empty: the folder's db:stop and db:stop:dead scripts when it has them.",
+                text: $mapping.stackDown,
+                reset: { mapping.stackDown = store.defaultStackDown(for: mapping.path) }
+            )
             Section {
                 Toggle("Open a Terminal window instead of VS Code", isOn: $mapping.opensInTerminal)
             } header: {
@@ -130,6 +148,31 @@ struct BlockSection: View {
         Section {
             ShellEditor(text: $text)
                 .frame(height: editorHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor)))
+        } header: {
+            HStack {
+                Text(title)
+                Spacer()
+                Button("Reset to default", action: reset).font(.caption)
+            }
+        } footer: {
+            Text(subtitle).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct PromptSection: View {
+    let title: String
+    let subtitle: String
+    @Binding var text: String
+    let reset: () -> Void
+
+    var body: some View {
+        Section {
+            TextEditor(text: $text)
+                .font(.body)
+                .frame(height: 110)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor)))
         } header: {

@@ -11,6 +11,10 @@ final class NativeHost {
     private var lastSent: [String: (fingerprint: String, at: Date)] = [:]
     private var launched: [String: (pid: pid_t, branch: String, at: Date)] = [:]
     private var stopping: Set<String> = []
+    private var stackWatches: [String: DispatchSourceTimer] = [:]
+    private var lastSentStacks: [String: (fingerprint: String, at: Date)] = [:]
+    private var launchedStacks: [String: (pid: pid_t, branch: String, at: Date)] = [:]
+    private var stoppingStacks: [String: Date] = [:]
 
     func run() -> Never {
         while true {
@@ -74,6 +78,75 @@ final class NativeHost {
                     self.send(payload)
                 }
             }
+        case "claude-it":
+            let pr = (message["pr"] as? NSNumber)?.intValue ?? 0
+            guard Approver.isValid(repo: repo, number: pr) else { return sendError(id, repo, "claude-it needs an owner/repo and a pull request number") }
+            let branch = (message["branch"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                let pid = try RunLauncher.launch(arguments: ["--claude", repo, String(pr)] + (branch.isEmpty ? [] : [branch]))
+                launchedStacks[stackKey(repo, pr)] = (pid, branch, Date())
+                stoppingStacks[stackKey(repo, pr)] = nil
+                sendStack(repo, pr, replyTo: id)
+                watchStack(repo, pr)
+            } catch {
+                send(["type": "stack", "repo": repo, "pr": pr, "replyTo": id ?? NSNull(),
+                      "state": ["repo": repo, "pr": pr, "status": "failed", "message": error.localizedDescription]])
+            }
+        case "stack-status":
+            let pr = (message["pr"] as? NSNumber)?.intValue ?? 0
+            guard Approver.isValid(repo: repo, number: pr) else { return sendError(id, repo, "stack-status needs an owner/repo and a pull request number") }
+            sendStack(repo, pr, replyTo: id)
+            if isTransient(stackSnapshot(repo, pr)) { watchStack(repo, pr) }
+        case "stacks":
+            sendStacks(replyTo: id)
+            for stack in Stacks.all() where isTransient(stackSnapshot(stack.repo, stack.pr)) { watchStack(stack.repo, stack.pr) }
+        case "stack-stop":
+            let pr = (message["pr"] as? NSNumber)?.intValue ?? 0
+            guard Approver.isValid(repo: repo, number: pr) else { return sendError(id, repo, "stack-stop needs an owner/repo and a pull request number") }
+            let force = message["force"] as? Bool ?? false
+            do {
+                _ = try RunLauncher.launch(arguments: ["--stack-down", repo, String(pr)] + (force ? ["--force"] : []))
+                launchedStacks[stackKey(repo, pr)] = nil
+                stoppingStacks[stackKey(repo, pr)] = Date()
+                sendStack(repo, pr, replyTo: id)
+                watchStack(repo, pr)
+            } catch {
+                sendError(id, repo, error.localizedDescription)
+            }
+        case "stack-stop-all":
+            do {
+                let all = Stacks.all()
+                _ = try RunLauncher.launch(arguments: ["--stack-down-all"])
+                for stack in all {
+                    launchedStacks[stackKey(stack.repo, stack.pr)] = nil
+                    stoppingStacks[stackKey(stack.repo, stack.pr)] = Date()
+                    watchStack(stack.repo, stack.pr)
+                }
+                sendStacks(replyTo: id)
+            } catch {
+                sendError(id, repo, error.localizedDescription)
+            }
+        case "stack-discuss":
+            let pr = (message["pr"] as? NSNumber)?.intValue ?? 0
+            guard Approver.isValid(repo: repo, number: pr) else { return sendError(id, repo, "stack-discuss needs an owner/repo and a pull request number") }
+            do {
+                _ = try RunLauncher.launch(arguments: ["--discuss", repo, String(pr)])
+                send(["type": "ok", "replyTo": id ?? NSNull()])
+            } catch {
+                sendError(id, repo, error.localizedDescription)
+            }
+        case "stack-guide":
+            let pr = (message["pr"] as? NSNumber)?.intValue ?? 0
+            guard Approver.isValid(repo: repo, number: pr) else { return sendError(id, repo, "stack-guide needs an owner/repo and a pull request number") }
+            send(["type": "stack-guide", "repo": repo, "pr": pr, "replyTo": id ?? NSNull(), "guide": Stacks.guide(repo: repo, pr: pr)])
+        case "stack-log":
+            let pr = (message["pr"] as? NSNumber)?.intValue ?? 0
+            let runLog = Stacks.dir(repo: repo, pr: pr).appendingPathComponent("run.log")
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            process.arguments = [FileManager.default.fileExists(atPath: runLog.path) ? runLog.path : RunPaths.globalLog.path]
+            try? process.run()
+            send(["type": "ok", "replyTo": id ?? NSNull()])
         case "open-log":
             let runLog = RunPaths.logFile(for: repo)
             let target = !repo.isEmpty && FileManager.default.fileExists(atPath: runLog.path) ? runLog : RunPaths.globalLog
@@ -168,6 +241,97 @@ final class NativeHost {
             }
         }
         watches[k] = timer
+        timer.resume()
+    }
+
+    // MARK: stacks
+
+    private func stackKey(_ repo: String, _ pr: Int) -> String { "\(repo.lowercased())#\(pr)" }
+
+    private func isTransient(_ state: [String: Any]) -> Bool {
+        let status = state["status"] as? String
+        return status == "starting" || status == "stopping"
+    }
+
+    /// The stack's state.json plus what the file cannot know: whether its process is alive, and
+    /// what this host just asked for. Between a launch and the CLI's first write, the launched pid
+    /// stands for the stack. A stack this host is stopping reads "stopping" until its folder is
+    /// gone or the CLI settled on "stopped" (worktree kept).
+    private func stackSnapshot(_ repo: String, _ pr: Int) -> [String: Any] {
+        let k = stackKey(repo, pr)
+        let folder = Stacks.dir(repo: repo, pr: pr)
+        let recorded = Stacks.readState(in: folder)
+        var state = recorded ?? ["repo": repo, "pr": pr, "status": "none"]
+        let filePid = (state["pid"] as? NSNumber)?.int32Value ?? 0
+
+        if let launch = launchedStacks[k] {
+            if filePid == launch.pid {
+                launchedStacks[k] = nil
+            } else if RunLauncher.isAlive(launch.pid) {
+                state = ["repo": repo, "pr": pr, "branch": launch.branch, "status": "starting", "phase": "start",
+                         "pid": Int(launch.pid), "startedAt": iso(launch.at)]
+            } else {
+                launchedStacks[k] = nil
+                if recorded == nil {
+                    state = ["repo": repo, "pr": pr, "branch": launch.branch, "status": "failed", "phase": "start",
+                             "message": "the mmco CLI exited before recording the stack (see the log)"]
+                }
+            }
+        }
+
+        let status = state["status"] as? String ?? "none"
+        let pid = (state["pid"] as? NSNumber)?.int32Value ?? 0
+        if (status == "starting" || status == "ready") && !RunLauncher.isAlive(pid) {
+            state["status"] = "failed"
+            state["message"] = "the stack's process is gone. Stop & clean removes what is left."
+        }
+        if let since = stoppingStacks[k] {
+            if recorded == nil || status == "stopped" || Date().timeIntervalSince(since) > 300 {
+                stoppingStacks[k] = nil
+            } else {
+                state["status"] = "stopping"
+            }
+        }
+        state["hasGuide"] = Stacks.hasGuide(repo: repo, pr: pr)
+        state["tail"] = RunLauncher.tail(file: folder.appendingPathComponent("run.log"), lines: 8)
+        return state
+    }
+
+    private func sendStack(_ repo: String, _ pr: Int, replyTo id: Any?) {
+        let state = stackSnapshot(repo, pr)
+        var message: [String: Any] = ["type": "stack", "repo": repo, "pr": pr, "state": state]
+        if let id { message["replyTo"] = id }
+        send(message)
+        lastSentStacks[stackKey(repo, pr)] = (fingerprint(state), Date())
+    }
+
+    private func sendStacks(replyTo id: Any?) {
+        var message: [String: Any] = ["type": "stacks", "stacks": Stacks.all().map { stackSnapshot($0.repo, $0.pr) }]
+        if let id { message["replyTo"] = id }
+        send(message)
+    }
+
+    /// Same polling as `watch`, while the stack starts or stops.
+    private func watchStack(_ repo: String, _ pr: Int) {
+        let k = stackKey(repo, pr)
+        guard stackWatches[k] == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let state = self.stackSnapshot(repo, pr)
+            let print = self.fingerprint(state)
+            let last = self.lastSentStacks[k]
+            if last == nil || last!.fingerprint != print || Date().timeIntervalSince(last!.at) >= 8 {
+                self.send(["type": "stack", "repo": repo, "pr": pr, "state": state])
+                self.lastSentStacks[k] = (print, Date())
+            }
+            if !self.isTransient(state) {
+                self.stackWatches[k]?.cancel()
+                self.stackWatches[k] = nil
+            }
+        }
+        stackWatches[k] = timer
         timer.resume()
     }
 
