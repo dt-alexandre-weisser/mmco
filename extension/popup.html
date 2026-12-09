@@ -34,6 +34,16 @@
     textarea { resize: vertical; margin-top: 4px; }
     .section { margin-top: 12px; padding-top: 8px; border-top: 1px solid #d0d7de; }
     .section label { color: #59636e; }
+    .stack { margin: 0 0 8px; padding: 8px; border: 1px solid #d0d7de; border-radius: 6px; }
+    .stack-title { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+    .stack-title span:last-child { font-weight: 400; color: #59636e; }
+    .stack-note { margin: 2px 0 0; color: #59636e; font-size: 12px; word-break: break-word; }
+    .stack .actions { margin-top: 6px; gap: 6px; flex-wrap: wrap; }
+    .stack .actions button { flex: none; padding: 3px 8px; font-size: 12px; }
+    button.quiet { color: #1f2328; background: #f6f8fa; border-color: #d0d7de; }
+    button.danger { background: #cf222e; }
+    #guide { height: 180px; margin-top: 8px; }
+    #guide[hidden], #stop-all[hidden] { display: none; }
     footer { margin-top: 12px; padding-top: 8px; border-top: 1px solid #d0d7de; display: flex; justify-content: space-between; font-size: 12px; }
     a { color: #0969da; text-decoration: none; cursor: pointer; }
   </style>
@@ -43,6 +53,7 @@
   <div class="tabs" role="tablist">
     <button class="tab" role="tab" id="tab-control" aria-controls="panel-control" aria-selected="true">Control</button>
     <button class="tab" role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false">Logs</button>
+    <button class="tab" role="tab" id="tab-stacks" aria-controls="panel-stacks" aria-selected="false">Stacks</button>
   </div>
   <div role="tabpanel" id="panel-control" aria-labelledby="tab-control">
   <div class="row"><span class="label">Repository</span><span class="value" id="repo">–</span></div>
@@ -63,6 +74,13 @@
   </div>
   <div role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" hidden>
     <pre id="tail"></pre>
+  </div>
+  <div role="tabpanel" id="panel-stacks" aria-labelledby="tab-stacks" hidden>
+    <div id="stacks"></div>
+    <p class="hint" id="stacks-empty">No stack. "Claude it locally" on a pull request starts one.</p>
+    <div class="actions"><button id="stop-all" class="danger" hidden>Stop & clean all</button></div>
+    <pre id="guide" hidden></pre>
+    <p class="hint">A stack is stopped on its own when it is too old (12 hours by default), when its pull request is merged or closed, or when the limit of stacks (2 by default) is reached.</p>
   </div>
   <footer>
     <a id="settings">Settings…</a>

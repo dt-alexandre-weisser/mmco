@@ -2,7 +2,8 @@
 // connected on demand; the host answers with `run` messages while a checkout runs and every
 // `run` is broadcast to all connected pages and popups. When the host cannot be reached (mmco.app
 // not installed, extension id not allowed), the requester gets `checkout-fallback` and opens the
-// mmco:// URL instead, without progress feedback.
+// mmco:// URL instead, without progress feedback. The `stack` and `stacks` messages of "Claude it
+// locally" travel the same way.
 const HOST = 'com.aweisser.mmco';
 const RETRY_AFTER_MS = 10_000;
 
@@ -116,6 +117,29 @@ chrome.runtime.onConnect.addListener((port) => {
         break;
       case 'stop':
         toHost({ id, type: 'stop', repo });
+        break;
+      // "Claude it locally". No fallback either: the stack is started, listed and stopped by mmco.app.
+      case 'claude-it':
+      case 'stack-stop':
+      case 'stack-discuss':
+      case 'stack-guide':
+      case 'stack-log':
+      case 'stack-status': {
+        const pr = Number(message.pr);
+        const sent = toHost({ id, type: message.type, repo, pr, branch: message.branch || '', force: Boolean(message.force) });
+        if (!sent && message.type !== 'stack-status') {
+          port.postMessage({
+            type: 'stack', repo, pr,
+            state: { repo, pr, status: 'failed', message: `mmco.app unreachable${hostError ? `: ${hostError}` : ''}` },
+          });
+        }
+        break;
+      }
+      case 'stacks':
+      case 'stack-stop-all':
+        if (!toHost({ id, type: message.type }) && hostError) {
+          port.postMessage({ type: 'host-error', message: hostError, extensionId: chrome.runtime.id });
+        }
         break;
       case 'open-log':
         if (!toHost({ id, type: 'open-log', repo })) port.postMessage({ type: 'open-log-fallback' });

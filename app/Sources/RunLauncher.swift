@@ -42,9 +42,12 @@ enum RunLauncher {
     private static var reapers: [pid_t: DispatchSourceProcess] = [:]
 
     static func launch(repo: String, branch: String) throws -> pid_t {
+        try launch(arguments: branch.isEmpty ? [repo] : [repo, branch])
+    }
+
+    static func launch(arguments: [String]) throws -> pid_t {
         guard let cli = Paths.cli(from: CLIRunner.loadConfig()) else { throw LaunchError.cliNotFound }
-        var args = [cli, repo]
-        if !branch.isEmpty { args.append(branch) }
+        let args = [cli] + arguments
 
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
@@ -134,7 +137,11 @@ enum RunLauncher {
 
     /// The last `lines` lines of the run's log, read from at most the trailing 64 KB.
     static func tail(repo: String, lines: Int) -> [String] {
-        guard let handle = try? FileHandle(forReadingFrom: RunPaths.logFile(for: repo)) else { return [] }
+        tail(file: RunPaths.logFile(for: repo), lines: lines)
+    }
+
+    static func tail(file: URL, lines: Int) -> [String] {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return [] }
         defer { try? handle.close() }
         let size = (try? handle.seekToEnd()) ?? 0
         let window: UInt64 = 64 * 1024
