@@ -12,6 +12,16 @@
 #   mmco --state <owner/repo>       print the last run's state (what the Chrome extension shows)
 #   mmco --default-pre              print the default pre-checkout block
 #   mmco --default-post <folder>    print the default post-checkout block for that folder
+#   mmco --claude <owner/repo> <pr> [branch]   "Claude it locally": worktree + stack + agent for a PR
+#   mmco --claude-launch <owner/repo> <pr> [branch]   same, in a new terminal tab (what the extension runs)
+#   mmco --stacks                   print every stack's state as a JSON array
+#   mmco --stack-down <owner/repo> <pr> [--force]   stop a stack and remove its worktree
+#   mmco --stack-down-all           same, for every stack
+#   mmco --reap                     stop the stacks that are dead, too old, or whose PR is closed
+#   mmco --discuss <owner/repo> <pr>   open a terminal on the stack's agent session
+#   mmco --default-claude-prompt    print the default prompt sent to the agent
+#   mmco --default-stack-up <folder>     print the default stack-up block for that folder
+#   mmco --default-stack-down <folder>   print the default stack-down block for that folder
 #   mmco --help
 #
 # FLOW  (each step is logged to ~/Library/Logs/mmco.log and mirrored in the run's state.json)
@@ -35,6 +45,22 @@
 # repo (slug = owner/repo lower-cased, other characters doubled underscores). state.json is rewritten
 # at every phase; run.log is this run's output. mmco.app's native-messaging host tails both for the
 # extension, and stops a run with SIGTERM to its process group.
+#
+# STACKS  ("Claude it locally")  ~/Library/Application Support/mmco/stacks/<slug>__pr-<n>/
+#   mmco --claude creates the worktree <repo>/.claude/worktrees/mmco-pr-<n> on the PR head, runs the
+#   install block, starts the row's stack-up block in the background, then runs `claude -p` in the
+#   worktree with a session id mmco picked. The agent seeds data and writes result.json (url,
+#   summary, howToTest). The servers belong to this process, never to the agent: the stack lives in
+#   this run's process group and dies with it. state.json holds status starting|ready|failed|
+#   stopped, phase, pid, pgid, worktree, sessionId and url.
+#   --stack-down is the only teardown path: kill the process group, kill what still has its cwd in
+#   the worktree, run the stack-down block (MMCO_STACK_PHASE=before-remove in the worktree, then
+#   after-remove in the main folder), remove the worktree. A worktree with uncommitted files or new
+#   commits is kept unless --force. --reap is run by launchd every 15 minutes (install.sh).
+#   The run stops and cleans up after itself on Ctrl-C, or when its terminal tab is closed.
+#   Config keys: stackTtlHours (12), maxStacks (2), claudePermissionMode (auto), claudeAllowedTools,
+#   claudeRunIn (terminal|background), discussIn (warp|terminal); per row: claudePrompt, stackUp,
+#   stackDown (empty = default).
 
 set -o pipefail
 
@@ -44,6 +70,7 @@ CONFIG="$CONFIG_DIR/config.json"
 LOG_DIR="$HOME/Library/Logs"
 LOG="$LOG_DIR/mmco.log"
 RUNS_DIR="$HOME/Library/Application Support/mmco/runs"
+STACKS_DIR="$HOME/Library/Application Support/mmco/stacks"
 TITLE="mmco"
 
 # ---------------------------------------------------------------- defaults
@@ -116,7 +143,7 @@ ensure_config() {
 
 # Interactive shells get nvm and Homebrew from .zshrc; a launch from mmco.app or Chrome does not.
 setup_path() {
-  export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/tools/bin:$PATH:/Applications/Visual Studio Code.app/Contents/Resources/app/bin"
+  export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/tools/bin:$HOME/.local/bin:$PATH:/Applications/Visual Studio Code.app/Contents/Resources/app/bin"
   if [ -s "$HOME/.nvm/nvm.sh" ]; then
     source "$HOME/.nvm/nvm.sh" --no-use
     nvm use default >/dev/null 2>&1 || true
@@ -236,6 +263,471 @@ on_term() {
 
 usage() { sed -n '2,/^[^#]/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
+# ---------------------------------------------------------------- stacks ("Claude it locally")
+
+package_manager() {
+  if [ -f "$1/pnpm-lock.yaml" ]; then echo pnpm
+  elif [ -f "$1/yarn.lock" ]; then echo yarn
+  elif [ -f "$1/package-lock.json" ]; then echo npm
+  fi
+}
+
+has_script() { [ -f "$1/package.json" ] && jq -e --arg s "$2" '.scripts // {} | has($s)' "$1/package.json" >/dev/null 2>&1; }
+
+default_claude_prompt() {
+  cat <<'PROMPT'
+I want to test pull request #{pr} of {repo} ({prUrl}), branch {branch}.
+Fill the local environment with the data I need to test what this pull request changes, then tell me which address to open and how to test it.
+PROMPT
+}
+
+# The first start script the folder has. It must stay in the foreground: the stack lives as long as it does.
+default_stack_up() {
+  local dir="$1" pm s
+  pm=$(package_manager "$dir")
+  [ -n "$pm" ] || return 0
+  for s in start-all dev start; do
+    if has_script "$dir" "$s"; then echo "$pm run $s"; return 0; fi
+  done
+}
+
+# Runs twice: in the worktree before it is removed, then in the main folder once it is gone.
+default_stack_down() {
+  local dir="$1" pm
+  pm=$(package_manager "$dir")
+  [ -n "$pm" ] || return 0
+  has_script "$dir" "db:stop" || has_script "$dir" "db:stop:dead" || return 0
+  echo 'case "$MMCO_STACK_PHASE" in'
+  has_script "$dir" "db:stop" && echo "  before-remove) $pm run db:stop ;;"
+  has_script "$dir" "db:stop:dead" && echo "  after-remove) $pm run db:stop:dead ;;"
+  echo 'esac'
+}
+
+cfg_value() { jq -r --arg k "$1" --arg d "$2" '.[$k] // $d' "$CONFIG" 2>/dev/null || echo "$2"; }
+stack_dir_of() { echo "$STACKS_DIR/$(slug "$1")__pr-$2"; }
+stack_field() { jq -r --arg f "$2" '.[$f] // "" | tostring' "$1/state.json" 2>/dev/null; }
+patch_stack() {
+  local sd="$1"; shift
+  [ -f "$sd/state.json" ] || return 0
+  jq "$@" --arg updatedAt "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '. + $ARGS.named' "$sd/state.json" > "$sd/state.json.tmp" 2>/dev/null \
+    && mv "$sd/state.json.tmp" "$sd/state.json"
+}
+
+# True when <pid> is a live mmco run. The command check guards against a recycled pid.
+mmco_alive() {
+  local pid="$1"
+  [[ "$pid" == <1-> ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  ps -o command= -p "$pid" 2>/dev/null | grep -q 'mmco'
+}
+
+iso_epoch() { date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$1" '+%s' 2>/dev/null || echo 0; }
+
+# Processes whose working directory is inside <dir>: what a dev server leaves behind when it left
+# the run's process group.
+kill_by_cwd() {
+  local dir="$1" pids
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  pids=(${(f)"$(lsof -d cwd -Fpn 2>/dev/null | awk -v d="$dir" '
+    /^p/ { pid = substr($0, 2) }
+    /^n/ { n = substr($0, 2); if (n == d || index(n, d "/") == 1) print pid }' | sort -u | grep -vx "$$")"})
+  [ ${#pids[@]} -gt 0 ] || return 0
+  log "processes still in $dir: ${pids[*]}, killing"
+  kill -TERM "${pids[@]}" 2>/dev/null
+  sleep 2
+  kill -KILL "${pids[@]}" 2>/dev/null
+  return 0
+}
+
+# stack_block <phase> <dir> <stack dir>: the row's stack-down block, for one phase.
+stack_block() {
+  local phase="$1" dir="$2" sd="$3" repo main block
+  [ -d "$dir" ] || return 0
+  repo=$(stack_field "$sd" repo); main=$(stack_field "$sd" path)
+  block=$(row_field "$repo" stackDown)
+  [ -n "${block//[[:space:]]/}" ] || block=$(default_stack_down "$dir")
+  [ -n "${block//[[:space:]]/}" ] || return 0
+  log "stack-down block ($phase) in $dir"
+  ( cd "$dir" || exit 0
+    [ -f .nvmrc ] && command -v nvm >/dev/null 2>&1 && nvm use >/dev/null 2>&1
+    MMCO_STACK_PHASE="$phase" MMCO_REPO="$repo" MMCO_PATH="$dir" MMCO_MAIN_PATH="$main" \
+      MMCO_PR="$(stack_field "$sd" pr)" MMCO_STACK_DIR="$sd" zsh -c "$block" ) || log "stack-down block ($phase): exit $?"
+}
+
+# HEAD, the tracked edits and the untracked files of a worktree, as one hash.
+wt_fingerprint() {
+  ( cd "$1" 2>/dev/null || exit 1
+    { git rev-parse HEAD; git diff HEAD; git ls-files -o --exclude-standard -z | xargs -0 shasum 2>/dev/null; } | shasum | cut -d' ' -f1 )
+}
+
+# The install and the agent leave files behind (a rewritten lockfile, seed output). The baseline is
+# the worktree as they left it: what differs from it later is somebody's work.
+write_baseline() {
+  [ -n "$WT" ] && [ -d "$WT" ] && [ -d "$STACK_DIR" ] && [ ! -f "$STACK_DIR/baseline" ] || return 0
+  wt_fingerprint "$WT" > "$STACK_DIR/baseline"
+}
+
+# True when the worktree holds nothing a removal would lose: it still matches its baseline. Without
+# a baseline (the run died early, or an orphan), only a clean worktree on its original commit does.
+worktree_disposable() {
+  local wt="$1" sd="$2" head
+  if [ -s "$sd/baseline" ]; then
+    [ "$(wt_fingerprint "$wt")" = "$(cat "$sd/baseline")" ]
+    return
+  fi
+  head=$(stack_field "$sd" head)
+  [ -z "$(git -C "$wt" status --porcelain 2>/dev/null)" ] || return 1
+  [ -z "$head" ] || [ "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" = "$head" ]
+}
+
+# stack_finish <stack dir> [--force]: remove the worktree and the stack folder. A worktree holding
+# work is kept, with the stack left as "stopped", unless --force.
+stack_finish() {
+  local sd="$1" force="${2:-}" wt main
+  wt=$(stack_field "$sd" worktree); main=$(stack_field "$sd" path)
+  if [ -n "$wt" ] && [ -d "$wt" ]; then
+    if [ "$force" = "--force" ] || worktree_disposable "$wt" "$sd"; then
+      git -C "$main" worktree remove --force "$wt" 2>&1 || { log "could not remove worktree $wt"; }
+    fi
+    if [ -d "$wt" ]; then
+      log "worktree kept, it holds uncommitted files or new commits: $wt"
+      patch_stack "$sd" --arg status stopped --arg phase end \
+        --arg message "Stopped. Worktree kept, it holds uncommitted files or new commits: $wt. mmco --stack-down $(stack_field "$sd" repo) $(stack_field "$sd" pr) --force discards them."
+      return 1
+    fi
+  fi
+  [ -d "$main" ] && git -C "$main" worktree prune 2>/dev/null
+  stack_block after-remove "$main" "$sd"
+  rm -f "$HOME/.warp/tab_configs/mmco-${sd:t}.toml" "$HOME/.warp/tab_configs/mmco-run-${sd:t}.toml"
+  rm -rf "$sd"
+  log "stack removed: ${sd:t}"
+}
+
+# stack_down <stack dir> [--force]: the only teardown path.
+stack_down() {
+  local sd="$1" force="${2:-}" pid pgid wt mine i
+  [ -f "$sd/state.json" ] || { [ -d "$sd" ] && rm -rf "$sd"; return 0; }
+  pid=$(stack_field "$sd" pid); pgid=$(stack_field "$sd" pgid); wt=$(stack_field "$sd" worktree)
+  mine=$(ps -o pgid= -p $$ | tr -d ' ')
+  log "stack down: ${sd:t} (pid ${pid:-?}, pgid ${pgid:-?})"
+  if mmco_alive "$pid" && [ "$pid" != "$$" ]; then
+    patch_stack "$sd" --arg status stopping --arg phase stopping --arg message ""
+    if [[ "$pgid" == <2-> ]] && [ "$pgid" != "$mine" ]; then kill -TERM -- "-$pgid" 2>/dev/null; fi
+    kill -TERM "$pid" 2>/dev/null
+    for i in {1..25}; do mmco_alive "$pid" || break; sleep 0.2; done
+    if [[ "$pgid" == <2-> ]] && [ "$pgid" != "$mine" ]; then kill -KILL -- "-$pgid" 2>/dev/null; fi
+    kill -KILL "$pid" 2>/dev/null
+  fi
+  patch_stack "$sd" --arg status stopping --arg phase stopping --arg message ""
+  kill_by_cwd "$wt"
+  stack_block before-remove "$wt" "$sd"
+  stack_finish "$sd" "$force"
+}
+
+stacks_json() {
+  local files=("$STACKS_DIR"/*/state.json(N))
+  if [ ${#files[@]} -eq 0 ]; then echo '[]'; else jq -s '.' "${files[@]}"; fi
+}
+
+# Stops what must not stay: a stack whose process died, one older than stackTtlHours, one whose
+# pull request is merged or closed, and a mmco worktree no stack knows.
+stack_reap() {
+  local ttl now sd st pid age reason repo pr prstate row wt
+  ttl=$(cfg_value stackTtlHours 12)
+  now=$(date -u '+%s')
+  for sd in "$STACKS_DIR"/*(N/); do
+    [ -f "$sd/state.json" ] || { rm -rf "$sd"; continue; }
+    st=$(stack_field "$sd" status); pid=$(stack_field "$sd" pid)
+    repo=$(stack_field "$sd" repo); pr=$(stack_field "$sd" pr)
+    age=$(( now - $(iso_epoch "$(stack_field "$sd" startedAt)") ))
+    reason=""
+    if [ "$st" = stopped ] && ! mmco_alive "$pid"; then
+      stack_finish "$sd" >/dev/null   # kept worktree: removed as soon as it holds no work
+      continue
+    fi
+    if ! mmco_alive "$pid"; then reason="its process is gone"
+    elif (( age > ttl * 3600 )); then reason="older than ${ttl}h"
+    else
+      prstate=$(gh pr view "$pr" -R "$repo" --json state --jq .state 2>/dev/null)
+      case "$prstate" in MERGED|CLOSED) reason="pull request ${prstate:l}" ;; esac
+    fi
+    [ -n "$reason" ] || continue
+    log "reap ${sd:t}: $reason"
+    stack_down "$sd"
+  done
+  jq -r '.mappings[] | "\(.repo)\t\(.path)"' "$CONFIG" 2>/dev/null | while IFS=$'\t' read -r repo row; do
+    for wt in "$row"/.claude/worktrees/mmco-pr-<->(N/); do
+      pr="${wt##*-pr-}"
+      sd=$(stack_dir_of "$repo" "$pr")
+      [ -d "$sd" ] && continue
+      log "reap orphan worktree: $wt"
+      mkdir -p "$sd"
+      jq -n --arg repo "$repo" --argjson pr "$pr" --arg path "$row" --arg worktree "$wt" \
+        '{ repo: $repo, pr: $pr, path: $path, worktree: $worktree, status: "stopping", phase: "stopping", pid: 0, pgid: 0, head: "" }' > "$sd/state.json"
+      stack_down "$sd"
+    done
+  done
+}
+
+# Opens a terminal tab in <dir> on <command>: a Warp tab, or a Terminal.app window ("discussIn").
+open_tab() {
+  local key="$1" title="$2" dir="$3" cmd="$4"
+  if [ "$(cfg_value discussIn warp)" = warp ] && [ -d "/Applications/Warp.app" ]; then
+    mkdir -p "$HOME/.warp/tab_configs"
+    { echo "name = \"mmco: $(as_str "$title")\""
+      echo "title = \"$(as_str "$title")\""
+      echo
+      echo '[[panes]]'
+      echo 'id = "main"'
+      echo 'type = "terminal"'
+      echo "directory = \"$(as_str "$dir")\""
+      echo "commands = [\"$(as_str "$cmd")\"]"
+    } > "$HOME/.warp/tab_configs/$key.toml"
+    open "warp://tab_config/$key" && return 0
+  fi
+  osascript -e 'tell application "Terminal"' -e 'activate' \
+    -e "do script \"$(as_str "cd $(printf '%q' "$dir") && $cmd")\"" -e 'end tell' >/dev/null
+}
+
+stack_discuss() {
+  local sd wt sid
+  sd=$(stack_dir_of "$1" "$2")
+  wt=$(stack_field "$sd" worktree); sid=$(stack_field "$sd" sessionId)
+  [ -n "$sid" ] && [ -d "$wt" ] || { echo "no stack with a session for $1#$2" >&2; notify "No stack with an agent session for $1#$2."; exit 1; }
+  open_tab "mmco-${sd:t}" "$1#$2" "$wt" "claude --resume $sid"
+  exit 0
+}
+
+STACK_DIR="" PR="" WT="" SID="" URL="" HEAD_SHA="" PGID=0 STACK_PID="" AGENT_PID=""
+
+write_stack_state() {
+  [ -n "$STACK_DIR" ] && [ -d "$STACK_DIR" ] || return 0
+  jq -n --arg repo "$REPO" --argjson pr "$PR" --arg branch "$BRANCH" --arg path "$DIR" --arg worktree "$WT" \
+    --arg sessionId "$SID" --arg url "$URL" --arg head "$HEAD_SHA" --arg phase "$PHASE" --arg status "$1" \
+    --arg message "${2:-}" --argjson pid $$ --argjson pgid "$PGID" --arg startedAt "$STARTED" \
+    --arg updatedAt "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+    '$ARGS.named' > "$STACK_DIR/state.json.tmp" 2>/dev/null && mv "$STACK_DIR/state.json.tmp" "$STACK_DIR/state.json"
+}
+
+stack_phase() { PHASE="$1"; write_stack_state starting; log "phase: $1"; }
+
+stack_kill_children() {
+  [ -n "$AGENT_PID" ] && kill -TERM "$AGENT_PID" 2>/dev/null
+  [ -n "$STACK_PID" ] && kill -TERM "$STACK_PID" 2>/dev/null
+  pkill -TERM -P $$ 2>/dev/null
+  return 0
+}
+
+# A failed run keeps its worktree and its agent session (Discuss still works) but no process.
+stack_die() {
+  log "ERROR: $*"
+  stack_kill_children
+  kill_by_cwd "$WT"
+  [ -n "$WT" ] && [ -d "$WT" ] && stack_block before-remove "$WT" "$STACK_DIR"
+  write_baseline
+  write_stack_state failed "$*"
+  notify "$*" "$REPO#$PR"
+  exit 1
+}
+
+# mmco --stack-down marks the stack "stopping" before it signals the run, and cleans up itself. Any
+# other signal (Ctrl-C, or the terminal tab of the run being closed) makes the run clean up after
+# itself, through the same teardown.
+stack_on_term() {
+  trap '' TERM INT HUP PIPE
+  log "stack stopped (SIG$1)"
+  stack_kill_children
+  write_baseline
+  if [ -f "$STACK_DIR/state.json" ] && [ "$(stack_field "$STACK_DIR" status)" != stopping ]; then
+    cd "$DIR" 2>/dev/null || cd /
+    stack_down "$STACK_DIR" && log "stopped and cleaned"
+  fi
+  exit 143
+}
+
+# What a click in the extension runs. "claudeRunIn": "terminal" (the default) opens a terminal tab
+# on mmco --claude, so the run and its agent are in sight and Ctrl-C stops them; "background" runs
+# it right here, detached. This process stays until the tab's run has recorded itself.
+stack_launch() {
+  local sd before pid dir cmd i
+  [[ "$PR" == <1-> ]] || { echo "--claude-launch takes a pull request number" >&2; exit 1; }
+  if [ "$(cfg_value claudeRunIn terminal)" != terminal ]; then stack_run; return; fi
+  exec >> "$LOG" 2>&1
+  sd=$(stack_dir_of "$REPO" "$PR")
+  before=$(stack_field "$sd" pid)
+  dir=$(lookup_row "$REPO"); [ -d "$dir" ] || dir="$HOME"
+  cmd="$(printf '%q' "$SELF") --claude $(printf '%q' "$REPO") $PR"
+  [ -n "$BRANCH" ] && cmd="$cmd $(printf '%q' "$BRANCH")"
+  log "claude: opening a terminal tab for $REPO#$PR"
+  open_tab "mmco-run-${sd:t}" "$REPO#$PR" "$dir" "$cmd"
+  for i in {1..${MMCO_LAUNCH_WAIT:-90}}; do
+    pid=$(stack_field "$sd" pid)
+    [ -n "$pid" ] && [ "$pid" != "$before" ] && mmco_alive "$pid" && exit 0
+    sleep 1
+  done
+  log "ERROR: no terminal tab started the run of $REPO#$PR"
+  notify "No terminal tab started the run. Set \"claudeRunIn\": \"background\" in the config to run without one." "$REPO#$PR"
+  exit 1
+}
+
+# The fixed part of the prompt: who owns the servers, and the format of the answer.
+stack_contract() {
+  cat <<CONTRACT
+
+You are in a git worktree mmco created for this, checked out on the pull request's head: $WT
+
+mmco already started the stack of this worktree, in the background, with:
+
+$(printf '%s\n' "$1" | sed 's/^/    /')
+
+Its output goes to $STACK_DIR/stack.log. Rules:
+- Wait until the stack answers, and find its address in that log or with the repository's own docs and skills.
+- Never start, restart or stop a server or a container, and never leave a process running after this session. mmco owns the stack and cleans it up.
+- Use the repository's own seeding skills and scripts where they exist.
+- Do not edit tracked files, commit or push.
+
+When you are done, write $STACK_DIR/result.json, exactly this shape:
+{"url": "<address to open to test this pull request>", "summary": "<one line>", "howToTest": "<markdown: the steps to test this pull request, the data you created, the flags to enable, the known limits>"}
+The url must be on http://localhost, as deep as possible into the screen this pull request changes.
+End your reply with this line: MMCO_URL: <the same url>
+CONTRACT
+}
+
+stack_run() {
+  local sd other count max oldest pm install up prompt mode tools agent rc guide key render i
+  [[ "$PR" == <1-> ]] || { echo "--claude takes a pull request number" >&2; exit 1; }
+  DIR=$(lookup_row "$REPO")
+  STACK_DIR=$(stack_dir_of "$REPO" "$PR")
+  STARTED=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  PGID=$(ps -o pgid= -p $$ | tr -d ' ')
+  mkdir -p "$STACKS_DIR"
+  exec 3>&1
+
+  # The previous stack of this pull request goes first; its folder holds this run's log from here on.
+  if [ -d "$STACK_DIR" ]; then
+    exec >> "$LOG" 2>&1
+    log "claude: replacing the previous stack of $REPO#$PR"
+    stack_down "$STACK_DIR"
+    if [ -d "$STACK_DIR" ]; then
+      notify "The previous worktree of this pull request holds work. See mmco --log." "$REPO#$PR"
+      exit 1
+    fi
+  fi
+  mkdir -p "$STACK_DIR"
+  exec > >(trap '' TERM INT HUP; tee -a "$LOG" "$STACK_DIR/run.log" >&3 2>/dev/null) 2>&1
+  trap 'stack_on_term TERM' TERM; trap 'stack_on_term INT' INT; trap 'stack_on_term HUP' HUP
+  PHASE=start
+  write_stack_state starting
+  log "claude: repo='$REPO' pr=$PR branch='${BRANCH:-?}' pid=$$ pgid=$PGID"
+
+  [ -n "$DIR" ] || stack_die "$REPO has no row in the mmco settings"
+  [ -d "$DIR/.git" ] || [ -f "$DIR/.git" ] || stack_die "$DIR is not a git repository"
+  DIR=$(cd "$DIR" && pwd -P) || stack_die "cannot cd into $DIR"
+  command -v "${MMCO_CLAUDE_BIN:-claude}" >/dev/null 2>&1 || stack_die "the claude CLI is not on PATH"
+
+  # One stack too many: the oldest goes.
+  max=$(cfg_value maxStacks 2)
+  while :; do
+    count=0 oldest=""
+    for sd in "$STACKS_DIR"/*(N/); do
+      [ "$sd" = "$STACK_DIR" ] && continue
+      case "$(stack_field "$sd" status)" in starting|ready) ;; *) continue ;; esac
+      count=$((count + 1))
+      if [ -z "$oldest" ] || [[ "$(stack_field "$sd" startedAt)" < "$(stack_field "$oldest" startedAt)" ]]; then oldest="$sd"; fi
+    done
+    (( count < max )) && break
+    log "stack limit ($max) reached, stopping the oldest: ${oldest:t}"
+    notify "Limit of $max stacks reached, stopping $(stack_field "$oldest" repo)#$(stack_field "$oldest" pr)." "$REPO#$PR"
+    stack_down "$oldest"
+    case "$(stack_field "$oldest" status)" in starting|ready|stopping) break ;; esac
+  done
+
+  stack_phase worktree
+  WT="$DIR/.claude/worktrees/mmco-pr-$PR"
+  git -C "$DIR" fetch --quiet origin "pull/$PR/head" || stack_die "git fetch of pull request #$PR failed in $DIR"
+  HEAD_SHA=$(git -C "$DIR" rev-parse FETCH_HEAD) || stack_die "cannot resolve the head of pull request #$PR"
+  [ -n "$BRANCH" ] || BRANCH=$(gh pr view "$PR" -R "$REPO" --json headRefName --jq .headRefName 2>/dev/null)
+  git -C "$DIR" worktree prune
+  if [ -e "$WT" ]; then local kept="$WT"; WT=""; stack_die "$kept already exists"; fi
+  mkdir -p "$DIR/.claude/worktrees"
+  git -C "$DIR" worktree add --quiet --detach "$WT" "$HEAD_SHA" || stack_die "git worktree add failed for $WT"
+  write_stack_state starting
+  log "worktree: $WT on $HEAD_SHA"
+
+  export MMCO_REPO="$REPO" MMCO_PATH="$WT" MMCO_MAIN_PATH="$DIR" MMCO_BRANCH="$BRANCH" MMCO_PR="$PR" MMCO_STACK_DIR="$STACK_DIR"
+  cd "$WT" || stack_die "cannot cd into $WT"
+  if [ -f .nvmrc ] && command -v nvm >/dev/null 2>&1; then nvm use >/dev/null 2>&1 || true; fi
+
+  stack_phase install
+  install=$(default_post "$WT")
+  run_block "install" "$install" || stack_die "the install failed (see the log)"
+
+  stack_phase stack
+  up=$(row_field "$REPO" stackUp)
+  [ -n "${up//[[:space:]]/}" ] || up=$(default_stack_up "$WT")
+  [ -n "${up//[[:space:]]/}" ] || stack_die "no stack-up block: $REPO has no start-all, dev or start script. Set one in the mmco settings."
+  : > "$STACK_DIR/stack.log"
+  ( cd "$WT" && exec zsh -c "$up" ) >> "$STACK_DIR/stack.log" 2>&1 &
+  STACK_PID=$!
+  log "stack-up block started (pid $STACK_PID): ${up//$'\n'/; }"
+
+  stack_phase agent
+  SID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  write_stack_state starting
+  prompt=$(row_field "$REPO" claudePrompt)
+  [ -n "${prompt//[[:space:]]/}" ] || prompt=$(default_claude_prompt)
+  prompt="${prompt//\{pr\}/$PR}"; prompt="${prompt//\{repo\}/$REPO}"; prompt="${prompt//\{branch\}/$BRANCH}"
+  prompt="${prompt//\{prUrl\}/https://github.com/$REPO/pull/$PR}"; prompt="${prompt//\{worktree\}/$WT}"
+  printf '%s\n%s\n' "$prompt" "$(stack_contract "$up")" > "$STACK_DIR/prompt.txt"
+  mode=$(cfg_value claudePermissionMode auto)
+  tools=(${(f)"$(jq -r '.claudeAllowedTools // empty | .[]' "$CONFIG" 2>/dev/null)"})
+  [ ${#tools[@]} -gt 0 ] || tools=(Read Glob Grep Skill Write Edit 'Bash(pnpm *)' 'Bash(yarn *)' 'Bash(npm run *)' 'Bash(node *)'
+    'Bash(curl *)' 'Bash(gh pr view *)' 'Bash(gh pr diff *)' 'Bash(git status*)' 'Bash(git log *)' 'Bash(git diff *)' 'Bash(git show *)'
+    'Bash(ls *)' 'Bash(cat *)' 'Bash(tail *)' 'Bash(head *)' 'Bash(grep *)' 'Bash(rg *)' 'Bash(sleep *)' 'Bash(lsof *)' 'Bash(docker ps*)')
+  log "agent: session $SID, permission mode $mode"
+  # What the agent says and does, one line per tool call, in the terminal and in run.log.
+  render='fromjson? | objects | select(.type == "assistant") | .message.content[]? |
+    if .type == "text" then .text
+    elif .type == "tool_use" then "  > \(.name) \((.input.command // .input.file_path // .input.pattern // .input.skill // .input.description // "") | tostring | .[0:200])"
+    else empty end'
+  "${MMCO_CLAUDE_BIN:-claude}" -p --session-id "$SID" --name "mmco: $REPO#$PR" --permission-mode "$mode" \
+    --add-dir "$STACK_DIR" --output-format stream-json --verbose --allowedTools "${tools[@]}" \
+    < "$STACK_DIR/prompt.txt" 2> "$STACK_DIR/agent.err" \
+    > >(trap '' TERM INT HUP; tee "$STACK_DIR/agent.jsonl" | jq -Rr --unbuffered "$render" 2>/dev/null) &
+  AGENT_PID=$!
+  wait "$AGENT_PID"; rc=$?
+  AGENT_PID=""
+  log "agent: exit $rc"
+  # The last event of the stream holds the reply; tee may still be writing it.
+  for i in {1..30}; do
+    agent=$(jq -rs '[.[] | objects | select(has("result"))] | last | .result // ""' "$STACK_DIR/agent.jsonl" 2>/dev/null)
+    [ -n "$agent" ] || [ "$rc" -ne 0 ] && break
+    sleep 0.1
+  done
+  guide=$(jq -r '.howToTest // ""' "$STACK_DIR/result.json" 2>/dev/null)
+  { [ -n "$guide" ] && printf '%s\n' "$guide" || printf '%s\n' "$agent"; } > "$STACK_DIR/guide.md"
+  [ "$rc" -eq 0 ] || stack_die "the agent failed (exit $rc): $(tail -n 3 "$STACK_DIR/agent.err" 2>/dev/null | tr '\n' ' ')"
+
+  URL=$(jq -r '.url // ""' "$STACK_DIR/result.json" 2>/dev/null)
+  [ -n "$URL" ] || URL=$(printf '%s\n' "$agent" | sed -n 's/^MMCO_URL:[[:space:]]*//p' | tail -n 1)
+  # The extension opens this address on a click: nothing but the local machine.
+  if ! [[ "$URL" =~ '^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?(/[^[:space:]]*)?$' ]]; then
+    URL=""
+    stack_die "the agent returned no localhost address (see How to test)"
+  fi
+  kill -0 "$STACK_PID" 2>/dev/null || stack_die "the stack-up block exited before the agent finished (see stack.log)"
+
+  PHASE=ready
+  write_baseline
+  write_stack_state ready "$(jq -r '.summary // ""' "$STACK_DIR/result.json" 2>/dev/null)"
+  log "ready: $URL"
+  notify "Ready to test: $URL" "$REPO#$PR"
+  [ -t 3 ] && echo "Ctrl-C here, or Stop & clean in the extension, stops the stack and removes its worktree."
+  wait "$STACK_PID"; rc=$?
+  STACK_PID=""
+  stack_die "the stack-up block exited (exit $rc, see stack.log)"
+}
+
 # ---------------------------------------------------------------- args
 
 REPO="" DIR="" BRANCH="" OPEN_IN=""
@@ -252,6 +744,36 @@ case "${1:-}" in
   --state) print_state "${2:?owner/repo required}" ;;
   --default-pre) default_pre; exit 0 ;;
   --default-post) default_post "${2:?folder required}"; exit 0 ;;
+  --default-claude-prompt) default_claude_prompt; exit 0 ;;
+  --default-stack-up) default_stack_up "${2:?folder required}"; exit 0 ;;
+  --default-stack-down) default_stack_down "${2:?folder required}"; exit 0 ;;
+  --stacks) stacks_json; exit 0 ;;
+  --claude)
+    REPO="${2:?owner/repo required}"; PR="${3:?pull request number required}"; BRANCH="${4:-}"
+    ensure_config; setup_path
+    stack_run ;;
+  --claude-launch)
+    REPO="${2:?owner/repo required}"; PR="${3:?pull request number required}"; BRANCH="${4:-}"
+    ensure_config; setup_path
+    stack_launch ;;
+  --stack-down)
+    ensure_config; setup_path
+    exec >> "$LOG" 2>&1
+    stack_down "$(stack_dir_of "${2:?owner/repo required}" "${3:?pull request number required}")" "${4:-}"
+    exit 0 ;;
+  --stack-down-all)
+    ensure_config; setup_path
+    exec >> "$LOG" 2>&1
+    for sd in "$STACKS_DIR"/*(N/); do stack_down "$sd"; done
+    exit 0 ;;
+  --reap)
+    ensure_config; setup_path
+    exec >> "$LOG" 2>&1
+    stack_reap
+    exit 0 ;;
+  --discuss)
+    ensure_config; setup_path
+    stack_discuss "${2:?owner/repo required}" "${3:?pull request number required}" ;;
   --path) DIR="${2:?folder required}"; BRANCH="${3:-}" ;;
   "") usage 1 ;;
   -*) echo "unknown option $1" >&2; usage 1 ;;

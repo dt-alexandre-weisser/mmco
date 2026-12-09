@@ -1,23 +1,23 @@
 # mmco
 
-Check out the GitHub branch you are looking at, in your local clone, from a button in Chrome.
+Check out the GitHub branch you are looking at, in your local clone, from a button in Chrome. Or have Claude start a seeded local stack for a pull request and hand you the address to test it.
 
 Three pieces, one flow:
 
 | Piece | Path | Role |
 | --- | --- | --- |
-| CLI | `bin/mmco` | Does everything: fetch, cleanup, checkout, open the folder, run the post-checkout block. Usable from a terminal on its own. |
+| CLI | `bin/mmco` | Does everything: fetch, cleanup, checkout, open the folder, run the post-checkout block, and the whole life of a "Claude it locally" stack. Usable from a terminal on its own. |
 | macOS app | `app/` | Faceless `mmco://` URL handler and Chrome native-messaging host. Starts CLI runs, reports their state to the extension, hosts the Settings window. |
 | Chrome extension | `extension/` | Injects **Checkout locally** on GitHub PR and branch pages, with a spinner while the run goes on, and **Approve** on pull request lists; popup with the run state, Go, Stop and Settings. |
 
 ## Install
 
-Requirements: macOS 14+, Command Line Tools (`xcode-select --install`), `jq`, `gh` logged in (`gh auth login`), VS Code with the `code` command.
+Requirements: macOS 14+, Command Line Tools (`xcode-select --install`), `jq`, `gh` logged in (`gh auth login`), VS Code with the `code` command. "Claude it locally" also needs the `claude` CLI, logged in.
 
 ```sh
 git clone git@github.com:dt-alexandre-weisser/mmco.git ~/tools/mmco
 cd ~/tools/mmco
-./install.sh              # builds ~/Applications/mmco.app, links bin/mmco, registers the native host
+./install.sh              # builds ~/Applications/mmco.app, links bin/mmco, registers the native host, loads the stack reaper
 ```
 
 Then load the extension once: `chrome://extensions` → Developer mode → **Load unpacked** → pick `~/tools/mmco/extension`.
@@ -29,6 +29,7 @@ Re-run `./install.sh` after pulling changes, then reload the extension in `chrom
 ## Use
 
 - On a GitHub PR: click **Checkout locally** next to the head branch. It spins through the checkout, reads **Post-checkout…** while the block runs, then **Checked out** or **Failed** (hover for the reason).
+- On a GitHub PR: **Claude it locally**, next to it, starts a local stack for the pull request. See [Claude it locally](#claude-it-locally).
 - On `/branches`: each row has a small **mmco** button with the same states.
 - On a repo's `/pulls` list and on the `/issues/<view>` dashboard: each pull request row has a blue **Approve** button after its title, except on your own pull requests. One click submits an approving review, with no confirmation and no comment. It turns into a small green checkmark, or red **Failed** (hover for GitHub's reason, click to retry). A pull request you have already approved shows the checkmark instead of the button. Your own pull requests get a small **Slack it** button there instead, the same as on the pull request page.
 - Anywhere on GitHub: the toolbar popup shows the detected repo and branch, the current run (phase, last log lines), lets you type another branch, and holds **Stop**, **Settings…**, **Config file** and **Log**.
@@ -52,6 +53,73 @@ Everything is logged to `~/Library/Logs/mmco.log` (`mmco --log`).
 ### Run state
 
 Each run writes `~/Library/Application Support/mmco/runs/<owner__repo>/state.json` (repo, branch, phase, status `running|done|failed|stopped`, pid, warnings) and `run.log`. The CLI rewrites `state.json` at every phase. The native host polls both, adds whether the pid is still alive, and streams the result to the extension. A run whose process died while the file still says `running` is reported as failed.
+
+## Claude it locally
+
+One click on a pull request gives you a running local stack, filled with data for that pull request, and the address to open.
+
+1. mmco creates the worktree `<folder>/.claude/worktrees/mmco-pr-<n>`, detached on the pull request's head (`pull/<n>/head`, so a fork works too), and installs its dependencies.
+2. mmco starts the row's **stack-up** block in the background. The servers are children of the mmco run, never of the agent.
+3. mmco runs `claude -p` in the worktree, with a session id it picked. What the agent says and each tool call it makes are printed as they come. The agent gets the row's **prompt**, then a fixed contract: wait for the stack, never start or stop a server, seed data with the repository's own skills, write `result.json` (`url`, `summary`, `howToTest`).
+4. The button turns green: **Ready to test · localhost:<port>**. A click opens the address. Only a `http://localhost` or `127.0.0.1` address is accepted.
+
+The click opens a terminal tab (Warp, or Terminal.app with `"discussIn": "terminal"`) and the whole run happens in it: `mmco --claude <owner/repo> <pr>`, the install, the agent at work. **Ctrl-C in that tab, or closing it, stops the run and cleans up**: same teardown as **Stop & clean**. The stack lives as long as the tab. `"claudeRunIn": "background"` in the config runs it detached instead, with no tab; the stack then lives until it is stopped or reaped.
+
+The caret next to the button holds the rest:
+
+| Entry | What it does |
+| --- | --- |
+| How to test | Shows the agent's explanation: the steps, the data it created, the flags to enable. |
+| Discuss with the agent | Opens a Warp tab in the worktree on `claude --resume <session id>`. `"discussIn": "terminal"` in the config uses Terminal.app. |
+| Start again | Tears the stack down and starts a new one. |
+| Open the log | The run's `run.log`. The servers' output is in `stack.log`, next to it. |
+| Stop & clean | Tears the stack down. |
+
+The toolbar popup's **Stacks** tab lists every stack, whatever the page, with the same actions and **Stop & clean all**.
+
+### No zombie stack
+
+Everything a stack owns is recorded in `~/Library/Application Support/mmco/stacks/<owner__repo>__pr-<n>/` (`state.json`, `run.log`, `stack.log`, `prompt.txt`, `result.json`, `guide.md`), and there is one teardown path, `mmco --stack-down <owner/repo> <pr>`:
+
+1. `SIGTERM` to the run's process group, `SIGKILL` five seconds later.
+2. Kill every process whose working directory is still inside the worktree. That catches a server that left the group.
+3. Run the row's **stack-down** block with `MMCO_STACK_PHASE=before-remove`, inside the worktree. This is for what a kill does not stop: containers.
+4. Remove the worktree, then run the block again with `after-remove`, inside the main folder.
+
+A stack is torn down:
+
+- from **Stop & clean**, in the page or in the popup;
+- on Ctrl-C in the run's terminal tab, or when that tab is closed;
+- when the same pull request is started again;
+- when a stack more than `maxStacks` (2) starts: the oldest goes;
+- by the reaper. `install.sh` loads a launchd agent (`com.aweisser.mmco.reaper`) that runs `mmco --reap` every 15 minutes. It stops a stack whose process died, one older than `stackTtlHours` (12), one whose pull request is merged or closed, and any `mmco-pr-<n>` worktree no stack knows.
+
+A worktree is never removed with work in it. When the stack is ready, mmco records a fingerprint of the worktree (HEAD, tracked edits, untracked files). If it differs at teardown, because you or the agent edited or committed there, the processes and containers are stopped but the worktree stays, and the button reads **Stopped**. **Discard the kept worktree**, or `mmco --stack-down <owner/repo> <pr> --force`, removes it.
+
+### Settings of a stack
+
+Per row, in the Settings window. Empty means the default, resolved at each run.
+
+| Field | Default |
+| --- | --- |
+| Prompt | `mmco --default-claude-prompt`. `{pr}`, `{repo}`, `{branch}`, `{prUrl}` and `{worktree}` are replaced. |
+| Stack up | The folder's `start-all`, `dev` or `start` script (`mmco --default-stack-up <folder>`). It must stay in the foreground. |
+| Stack down | The folder's `db:stop` (before-remove) and `db:stop:dead` (after-remove) scripts when it has them (`mmco --default-stack-down <folder>`). |
+
+Both blocks get `MMCO_REPO`, `MMCO_PATH` (the worktree), `MMCO_MAIN_PATH`, `MMCO_BRANCH`, `MMCO_PR` and `MMCO_STACK_DIR`.
+
+Global keys, in `~/.config/mmco/config.json` only:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `stackTtlHours` | `12` | Age at which the reaper stops a stack. |
+| `maxStacks` | `2` | Stacks running at once. |
+| `claudePermissionMode` | `auto` | `--permission-mode` of the agent. |
+| `claudeAllowedTools` | read and search tools, `Write`, `Edit`, `Skill`, and `Bash` limited to the package manager, `node`, `curl`, read-only `git` and `gh pr` | `--allowedTools` of the agent, as an array. |
+| `claudeRunIn` | `terminal` | `terminal`: the run happens in a terminal tab. `background`: detached, no tab. |
+| `discussIn` | `warp` | Terminal used for the run and for **Discuss**: `warp` or `terminal`. |
+
+The agent runs unattended on the code of the pull request, with your account. Use it on pull requests you would check out anyway.
 
 ## Settings
 
@@ -87,6 +155,11 @@ The extension holds no GitHub token. A click sends `approve` with `owner/repo` a
 
 ## Known limits
 
+- **Claude it locally** depends on the repository for isolation between stacks. module-mm derives its ports and its database container from the worktree name. A repository that binds fixed ports can run one stack at a time: set `"maxStacks": 1`.
+- A stack-up block that starts its servers in the background and exits ends the stack: mmco reports **Claude failed** and stops what it started.
+- A terminal that kills the run outright when its tab closes (`SIGKILL`) leaves the cleanup to the reaper, within 15 minutes, or to **Stop & clean**.
+- After an update, a mmco.app older than the extension does not know **Claude it locally**: the button reads **Claude failed** and says to run `install.sh`.
+
 - **Approve** acts as the `gh` account, which may differ from the account signed in to GitHub in Chrome. Without the host every row shows **Approve** after five seconds, approved or not.
 
 - PRs from a fork: the branch lives on the fork, not on `origin`; the run lands on the default branch with a warning.
@@ -99,9 +172,9 @@ The extension holds no GitHub token. A click sends `approve` with `owner/repo` a
 
 ```
 bin/mmco                  the CLI
-app/Sources/*.swift       AppKit shell, SwiftUI settings, NativeHost + RunLauncher + Approver (Chrome host)
+app/Sources/*.swift       AppKit shell, SwiftUI settings, NativeHost + RunLauncher + Approver + Stacks (Chrome host)
 app/Info.plist            LSUIElement, mmco:// scheme
 app/build.sh              swiftc build, --install copies to ~/Applications
 extension/                manifest.json, background.js, content.js, popup.*, icons/ (gen-icons.py regenerates them)
-install.sh                one-shot install, writes the native-messaging host manifest
+install.sh                one-shot install, writes the native-messaging host manifest and the reaper's launchd agent
 ```

@@ -2,7 +2,8 @@
 // branch, and answers the popup's detect/open messages. A click goes to the background service
 // worker, which talks to mmco.app over native messaging; the button then mirrors the run's state
 // (spinner while it runs, then checked out / failed). Without the host it falls back to an
-// mmco:// URL. Pull request lists also get an "Approve" button per row, which has no fallback:
+// mmco:// URL. A pull request also gets "Claude it locally" (a seeded local stack, no fallback
+// either). Pull request lists also get an "Approve" button per row, which has no fallback:
 // the approval is submitted by mmco.app with the local gh login.
 (() => {
   const BUTTON_CLASS = 'mmco-button';
@@ -234,6 +235,201 @@
     return button;
   };
 
+  // ---------------------------------------------------------------- Claude it locally
+
+  // One control per pull request: the main button starts a stack (worktree, servers, an agent that
+  // seeds data), then shows the address the agent returned and opens it. The caret next to it
+  // holds the rest: the agent's "how to test", a terminal on its session, stop and clean. Every
+  // action goes to mmco.app; the stack itself is owned by the mmco CLI and survives this page.
+  const STACK_URL = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/\S*)?$/;
+  const STACK_PHASES = {
+    start: 'starting', worktree: 'worktree', install: 'installing', stack: 'starting the stack', agent: 'seeding data',
+  };
+
+  const showGuide = (title, text) => {
+    document.querySelector('.mmco-guide')?.remove();
+    const panel = document.createElement('div');
+    panel.className = 'mmco-guide';
+    const head = document.createElement('div');
+    head.className = 'mmco-guide-head';
+    const name = document.createElement('strong');
+    name.textContent = title;
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.textContent = 'Copy';
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(text); copy.textContent = 'Copied'; } catch { copy.textContent = 'Refused'; }
+    });
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = 'Close';
+    close.addEventListener('click', () => panel.remove());
+    head.append(name, copy, close);
+    const body = document.createElement('pre');
+    body.textContent = text || 'The agent left no explanation.';
+    panel.append(head, body);
+    document.body.appendChild(panel);
+  };
+
+  document.addEventListener('click', (event) => {
+    for (const open of document.querySelectorAll('.mmco-stack-menu:not([hidden])')) {
+      if (!open.parentElement.contains(event.target)) open.hidden = true;
+    }
+  });
+  window.addEventListener('scroll', () => {
+    for (const open of document.querySelectorAll('.mmco-stack-menu:not([hidden])')) open.hidden = true;
+  }, { passive: true });
+
+  const makeStackControl = (repo, pr, branch) => {
+    const wrap = document.createElement('span');
+    wrap.className = 'mmco-stack';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `${BUTTON_CLASS} mmco-button--claude`;
+    const icon = document.createElement('span');
+    icon.className = 'mmco-icon';
+    const label = document.createElement('span');
+    label.className = 'mmco-label';
+    button.append(icon, label);
+    const caret = document.createElement('button');
+    caret.type = 'button';
+    caret.className = `${BUTTON_CLASS} mmco-stack-caret`;
+    caret.textContent = '▾';
+    caret.title = 'mmco: how to test, discuss with the agent, stop';
+    const menu = document.createElement('div');
+    menu.className = 'mmco-stack-menu';
+    menu.hidden = true;
+    wrap.append(button, caret, menu);
+
+    let current = { status: 'none' };
+    const ask = (type, extra = {}) => send({ type, repo, pr, branch, ...extra });
+    // A mmco.app older than this extension does not know the request and never reports a stack.
+    const OUTDATED = 'mmco.app did not answer: it is older than this extension. Run install.sh in the mmco folder, then retry.';
+    let unanswered = 0;
+    const answered = () => { clearTimeout(unanswered); unanswered = 0; };
+    const start = () => {
+      render({ status: 'starting', phase: 'start' });
+      if (!ask('claude-it')) return render({ status: 'failed', message: 'the mmco extension was reloaded: reload this page' });
+      answered();
+      unanswered = setTimeout(() => { unanswered = 0; render({ status: 'failed', message: OUTDATED }); }, 8000);
+    };
+    const stop = (force = false) => {
+      render({ ...current, status: 'stopping' });
+      ask('stack-stop', { force });
+    };
+
+    const items = () => {
+      const list = [];
+      const status = current.status;
+      if (current.hasGuide) list.push([status === 'ready' ? 'How to test' : 'What the agent answered', () => ask('stack-guide')]);
+      if (current.sessionId && status !== 'stopping') list.push(['Discuss with the agent', () => ask('stack-discuss')]);
+      if (status === 'ready') list.push(['Start again', start]);
+      if (status !== 'none') list.push(['Open the log', () => ask('stack-log')]);
+      if (status === 'stopped') {
+        list.push(['Discard the kept worktree', () => {
+          if (window.confirm('mmco: discard the worktree of this pull request, with the uncommitted files and commits it holds?')) stop(true);
+        }]);
+      } else if (status !== 'none' && status !== 'stopping') {
+        list.push(['Stop & clean', () => stop()]);
+      }
+      return list;
+    };
+
+    const set = (state, text, title) => {
+      button.dataset.state = state;
+      label.textContent = text;
+      button.title = title;
+    };
+
+    function render(state) {
+      current = state || { status: 'none' };
+      const tail = (current.tail || []).slice(-3).join('\n');
+      switch (current.status) {
+        case 'starting':
+          set('running', `Claude: ${STACK_PHASES[current.phase] || current.phase || 'starting'}…`, `mmco: ${tail || 'starting'}`);
+          break;
+        case 'ready': {
+          let host = current.url || '';
+          try { host = new URL(current.url).host; } catch { /* shown as is */ }
+          set('done', `Ready to test · ${host}`, `mmco: open ${current.url}${current.message ? `\n${current.message}` : ''}`);
+          break;
+        }
+        case 'failed':
+          set('failed', 'Claude failed', `mmco: ${current.message || 'failed'}\nClick to retry.`);
+          break;
+        case 'stopping':
+          set('running', 'Cleaning up…', 'mmco: stopping the stack and removing its worktree');
+          break;
+        case 'stopped':
+          set('stopped', 'Stopped', `mmco: ${current.message || 'stopped'}`);
+          break;
+        default:
+          set('idle', 'Claude it locally', `mmco: start a local stack for #${pr}, seeded by Claude, in a worktree of your ${repo}`);
+      }
+      caret.hidden = current.status === 'none';
+      if (current.status === 'none') menu.hidden = true;
+    }
+    render(current);
+
+    const entry = {
+      button: wrap,
+      receive(message) {
+        if ((message.repo || '').toLowerCase() !== repo.toLowerCase()) return;
+        if (message.type === 'error' && unanswered && /unknown message type/.test(message.message || '')) {
+          answered();
+          render({ status: 'failed', message: OUTDATED });
+          return;
+        }
+        if (Number(message.pr) !== pr) return;
+        if (message.type === 'stack' && message.state) { answered(); render(message.state); }
+        else if (message.type === 'stack-guide') showGuide(`${repo}#${pr}`, message.guide || '');
+      },
+    };
+    buttons.add(entry);
+
+    button.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const status = current.status;
+      if (status === 'starting' || status === 'stopping') return;
+      if (status === 'ready') {
+        if (STACK_URL.test(current.url || '')) window.open(current.url, '_blank', 'noopener');
+        return;
+      }
+      if (status === 'stopped') { menu.hidden = false; open(); return; }
+      start();
+    });
+
+    function fill() {
+      menu.replaceChildren(...items().map(([text, action]) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.textContent = text;
+        item.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          menu.hidden = true;
+          action();
+        });
+        return item;
+      }));
+    }
+    // GitHub's header clips what overflows it, so the menu is placed against the viewport.
+    function open() {
+      fill();
+      const box = wrap.getBoundingClientRect();
+      menu.style.top = `${box.bottom + 4}px`;
+      menu.style.left = `${box.left}px`;
+    }
+    caret.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      menu.hidden = !menu.hidden;
+      if (!menu.hidden) open();
+    });
+    return wrap;
+  };
+
   const prUrl = () => {
     const m = location.pathname.match(/^\/[^/]+\/[^/]+\/pull\/\d+/);
     return m ? `${location.origin}${m[0]}` : null;
@@ -365,6 +561,11 @@
     if (!found || found.kind !== 'pull' || !found.anchor || !found.branch) return false;
     if (found.anchor.querySelector(`.${BUTTON_CLASS}`)) return false;
     found.anchor.appendChild(makeButton(found.repo, found.branch, false));
+    const number = Number(location.pathname.match(/^\/[^/]+\/[^/]+\/pull\/(\d+)/)?.[1]);
+    if (number) {
+      found.anchor.appendChild(makeStackControl(found.repo, number, found.branch));
+      send({ type: 'stack-status', repo: found.repo, pr: number });
+    }
     const url = prUrl();
     if (url) found.anchor.appendChild(makeSlackButton(url));
     return found.repo;
