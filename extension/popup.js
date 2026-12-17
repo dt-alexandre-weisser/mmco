@@ -37,6 +37,31 @@ const initSlackTemplate = async () => {
   });
 };
 
+// Custom emojis of the {rdm} pool, one Slack shortcode per line. The list is about 14 KB, over the
+// 8 KB per item of storage.sync, so it lives in storage.local. No stored list means the snapshot.
+const parseEmojiNames = (text) =>
+  [...new Set(text.split(/[\s,]+/).map((name) => name.replace(/^:+|:+$/g, '')).filter(Boolean))];
+
+const initSlackEmojis = async () => {
+  const field = $('slack-emojis');
+  const show = (names) => { $('slack-emojis-count').textContent = String(names.length); };
+  const { slackCustomEmojis } = await chrome.storage.local.get('slackCustomEmojis');
+  const names = slackCustomEmojis?.length ? slackCustomEmojis : SLACK_CUSTOM_EMOJIS;
+  field.value = names.join('\n');
+  show(names);
+  field.addEventListener('input', () => {
+    const edited = parseEmojiNames(field.value);
+    show(edited.length ? edited : SLACK_CUSTOM_EMOJIS);
+    if (edited.length) chrome.storage.local.set({ slackCustomEmojis: edited });
+    else chrome.storage.local.remove('slackCustomEmojis');
+  });
+  $('slack-emojis-reset').addEventListener('click', () => {
+    chrome.storage.local.remove('slackCustomEmojis');
+    field.value = SLACK_CUSTOM_EMOJIS.join('\n');
+    show(SLACK_CUSTOM_EMOJIS);
+  });
+};
+
 // Control / Logs tabs. The log tail only has a scroll height while its panel is shown, so it is
 // pinned to the bottom again on every switch to it.
 const scrollTail = () => { $('tail').scrollTop = $('tail').scrollHeight; };
@@ -203,4 +228,5 @@ const init = async () => {
 
 initTabs();
 initSlackTemplate();
+initSlackEmojis();
 init();
