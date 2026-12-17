@@ -69,7 +69,12 @@
   <div class="section">
     <label for="slack-template">Slack it message</label>
     <textarea id="slack-template" rows="2" spellcheck="false"></textarea>
-    <p class="hint"><code>{url}</code> is replaced by the pull request link, each <code>{rdm}</code> by a random emoji. Empty = default.</p>
+    <p class="hint"><code>{url}</code> is replaced by the pull request link, each <code>{rdm}</code> by a random emoji, built-in or custom (below). Empty = default.</p>
+  </div>
+  <div class="section">
+    <label for="slack-emojis">Custom emojis for {rdm}</label>
+    <textarea id="slack-emojis" rows="4" spellcheck="false"></textarea>
+    <p class="hint"><span id="slack-emojis-count"></span> Slack shortcodes, one per line, without colons, drawn with the built-in emojis. Empty = the workspace snapshot. <a id="slack-emojis-reset">Reset to snapshot</a></p>
   </div>
   </div>
   <div role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" hidden>
@@ -87,6 +92,7 @@
     <a id="config">Config file</a>
     <a id="log">Log</a>
   </footer>
+  <script src="slack-emojis.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

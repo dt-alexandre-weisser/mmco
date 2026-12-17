@@ -30,6 +30,7 @@ Re-run `./install.sh` after pulling changes, then reload the extension in `chrom
 
 - On a GitHub PR: click **Checkout locally** next to the head branch. It spins through the checkout, reads **Post-checkout…** while the block runs, then **Checked out** or **Failed** (hover for the reason).
 - On a GitHub PR: **Claude it locally**, next to it, starts a local stack for the pull request. See [Claude it locally](#claude-it-locally).
+- On a GitHub PR: **Slack it** copies a review request for it to the clipboard. See [Slack it](#slack-it).
 - On `/branches`: each row has a small **mmco** button with the same states.
 - On a repo's `/pulls` list and on the `/issues/<view>` dashboard: each pull request row has a blue **Approve** button after its title, except on your own pull requests. One click submits an approving review, with no confirmation and no comment. It turns into a small green checkmark, or red **Failed** (hover for GitHub's reason, click to retry). A pull request you have already approved shows the checkmark instead of the button. Your own pull requests get a small **Slack it** button there instead, the same as on the pull request page.
 - Anywhere on GitHub: the toolbar popup shows the detected repo and branch, the current run (phase, last log lines), lets you type another branch, and holds **Stop**, **Settings…**, **Config file** and **Log**.
@@ -117,6 +118,16 @@ Global keys, in `~/.config/mmco/config.json` only:
 
 The agent runs unattended on the code of the pull request, with your account. Use it on pull requests you would check out anyway.
 
+## Slack it
+
+**Slack it** copies the message set in the popup's **Slack it message** field (default `:approved_stamp: {url} plz`) to the clipboard, to paste in Slack. `{url}` becomes the pull request link. Each `{rdm}` becomes its own random emoji, drawn again on every copy.
+
+The draw is uniform over one pool: 32 built-in Unicode emojis and the custom emojis of the Slack workspace. A custom emoji is written as its shortcode, `:name:`, which Slack turns into the emoji on send.
+
+The custom names are edited in the popup, one per line, under **Custom emojis for {rdm}**. They are kept in `chrome.storage.local`, because the list is over the 8 KB per item of `chrome.storage.sync`, so they stay on this Chrome profile. An empty field, or **Reset to snapshot**, goes back to the snapshot bundled in `extension/slack-emojis.js`.
+
+That snapshot is refreshed by a Claude session with the Slack MCP connected: it sweeps `slack_search_emojis` over the workspace, keeps the custom emoji names, and regenerates `extension/slack-emojis.js` (one quoted name per line, no colons). Reload the extension afterwards. A list edited in the popup takes precedence until it is reset.
+
 ## Settings
 
 `mmco --settings` (or the popup link) opens the mapping table. One row per repo:
@@ -169,6 +180,6 @@ bin/mmco                  the CLI
 app/Sources/*.swift       AppKit shell, SwiftUI settings, NativeHost + RunLauncher + Approver + Stacks (Chrome host)
 app/Info.plist            LSUIElement, mmco:// scheme
 app/build.sh              swiftc build, --install copies to ~/Applications
-extension/                manifest.json, background.js, content.js, popup.*, icons/ (gen-icons.py regenerates them)
+extension/                manifest.json, background.js, content.js, popup.*, slack-emojis.js (Slack it snapshot), icons/ (gen-icons.py regenerates them)
 install.sh                one-shot install, writes the native-messaging host manifest and the reaper's launchd agent
 ```

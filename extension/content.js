@@ -185,18 +185,26 @@
 
   // "Slack it": copies the message set in the popup (default ":approved_stamp: <url> plz") to the
   // clipboard, to paste in Slack. {url} in the message is replaced by the pull request link, and
-  // each {rdm} by its own random emoji, drawn again on every copy.
+  // each {rdm} by its own random emoji, drawn again on every copy. The draw covers SLACK_EMOJIS and
+  // the workspace's custom emojis, written :name: since Slack turns a pasted shortcode into the
+  // emoji on send: the list edited in the popup, else the snapshot of slack-emojis.js.
   const SLACK_RESET_MS = 3000;
   const SLACK_TEMPLATE_DEFAULT = ':approved_stamp: {url} plz';
   const SLACK_EMOJIS = [
     '🙏', '🚀', '✨', '🔥', '👀', '🎉', '💪', '🙌', '⚡', '🌟', '🍀', '🦄', '🐙', '🦊', '🐢', '🍕',
     '🍩', '☕', '🌈', '🎯', '🧠', '💡', '🛠️', '📦', '🔍', '🥳', '😇', '🤞', '👍', '💯', '🫶', '🌻',
   ];
-  const randomEmoji = () => SLACK_EMOJIS[Math.floor(Math.random() * SLACK_EMOJIS.length)];
+  const slackEmojiPool = async () => {
+    let custom = [];
+    try { ({ slackCustomEmojis: custom = [] } = await chrome.storage.local.get('slackCustomEmojis')); } catch { /* extension reloaded */ }
+    return [...SLACK_EMOJIS, ...(custom.length ? custom : SLACK_CUSTOM_EMOJIS).map((name) => `:${name}:`)];
+  };
 
   const slackMessage = async (url) => {
     let template = '';
     try { ({ slackTemplate: template } = await chrome.storage.sync.get('slackTemplate')); } catch { /* extension reloaded */ }
+    const pool = await slackEmojiPool();
+    const randomEmoji = () => pool[Math.floor(Math.random() * pool.length)];
     return (template || SLACK_TEMPLATE_DEFAULT).replaceAll('{url}', url).replaceAll('{rdm}', randomEmoji);
   };
 
